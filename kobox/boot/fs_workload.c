@@ -439,6 +439,14 @@ static int fs_metadata(const struct fs_test_ops *ops, void *ctx,
 			    "suite/meta", 4, 0, AT_EACCESS), 0);
 	EXPECT(ops->metadata(ctx, FS_GROUP, FS_TEST_ACCESS, 0,
 			    "suite/meta", 2, 0, AT_EACCESS), -EACCES);
+	EXPECT(ops->metadata(ctx, FS_GROUP, FS_TEST_ACCESS, ~(uint64_t)0,
+			    "/suite/meta", 4, 0, AT_EACCESS), 0);
+	EXPECT(ops->metadata(ctx, FS_OTHER, FS_TEST_ACCESS, ~(uint64_t)0,
+			    "/suite/meta", 4, 0, AT_EACCESS), -EACCES);
+	EXPECT(ops->metadata(ctx, FS_ROOT, FS_TEST_ACCESS, 0,
+			    "/suite/missing-meta", 0, 0, 0), -ENOENT);
+	EXPECT(ops->metadata(ctx, FS_ROOT, FS_TEST_ACCESS, ~(uint64_t)0,
+			    "suite/meta", 0, 0, 0), -EBADF);
 	EXPECT(ops->metadata(ctx, FS_ROOT, FS_TEST_ACCESS, file,
 			    "", 4, 0, AT_EMPTY_PATH), 0);
 	EXPECT(ops->metadata(ctx, FS_ROOT, FS_TEST_ACCESS, 0,

@@ -59,6 +59,8 @@ struct kobox_linux_pci_report {
 
 #ifdef __KERNEL__
 struct pci_host_bridge;
+struct pci_dev;
+int kobox_linux_i915_publish_outputs(struct pci_dev *dev);
 int kobox_linux_pci_scan(const struct kobox_linux_pci_host *host,
 			struct pci_host_bridge **bridge_out);
 int kobox_linux_pci_remove(struct pci_host_bridge *bridge);

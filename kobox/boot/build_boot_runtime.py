@@ -339,7 +339,8 @@ def link_runtime(arguments):
     arguments.protocol_include = arguments.source_tree.parent / "protocol/generated/include"
     (arguments.output_dir / ".metadata").mkdir(parents=True, exist_ok=True)
     source_names = sources.support_sources(arguments.with_gates,
-                                           arguments.device_profile)
+        arguments.device_profile,
+        "CONFIG_VT=y" in (arguments.canonical_build_dir / ".config").read_text().splitlines())
     support = []
     common_cflags = arguments.extra_cflags
     for source in source_names:
@@ -419,6 +420,17 @@ def link_runtime(arguments):
     task.run([
         arguments.ld, "-static", "-Bsymbolic", "-z", "defs",
         "--wrap=kernel_execve", "--wrap=prepare_namespace",
+        *(("--wrap=acpi_os_map_memory", "--wrap=acpi_os_unmap_memory",
+           "--wrap=acpi_ex_system_memory_space_handler", "--wrap=acpi_ev_system_memory_region_setup",
+           "--wrap=acpi_os_read_pci_configuration", "--wrap=acpi_os_write_pci_configuration",
+           "--wrap=acpi_os_read_port", "--wrap=acpi_os_write_port",
+           "--wrap=acpi_pic_sci_set_trigger", "--wrap=acpi_gsi_to_irq", "--wrap=acpi_os_install_interrupt_handler",
+           "--wrap=acpi_os_remove_interrupt_handler")
+          if arguments.device_profile in ("acpi-power", "i2c-touchpad") else ()),
+        *(("--wrap=acpi_pci_irq_enable", "--wrap=acpi_pci_irq_disable")
+          if arguments.device_profile == "i2c-touchpad" else ()),
+        *(("--wrap=iommu_dma_map_sg", "--wrap=iommu_dma_unmap_sg")
+          if arguments.device_profile == "i915" else ()),
         "--wrap=ioremap_page_range",
         "--wrap=get_vm_area_caller", "--wrap=memtype_kernel_map_sync",
         "--wrap=set_direct_map_invalid_noflush",
@@ -458,13 +470,15 @@ def build_inputs(arguments):
     arguments.extra_cflags = ["-DKOBOX_BOOT_RUNTIME=1",
                               f"-DKOBOX_BOOT_GPU={int(arguments.device_profile in ('gpu', 'amdgpu', 'i915'))}",
                               f"-DKOBOX_BOOT_VIRTIO_GPU={int(arguments.device_profile == 'gpu')}",
+                              f"-DKOBOX_BOOT_I915={int(arguments.device_profile == 'i915')}",
                               f"-DKOBOX_BOOT_AMDGPU={int(arguments.device_profile == 'amdgpu')}",
                               f"-DKOBOX_BOOT_NET={int(arguments.device_profile in ('virtio-net', 'network', 'wifi'))}",
                               f"-DKOBOX_BOOT_WIFI={int(arguments.device_profile == 'wifi')}",
-                              f"-DKOBOX_BOOT_INPUT={int(arguments.device_profile in ('usb-hid', 'usb-storage', 'ps2'))}",
+                              f"-DKOBOX_BOOT_INPUT={int(arguments.device_profile in ('usb-hid', 'usb-storage', 'ps2', 'i2c-touchpad'))}",
                               f"-DKOBOX_BOOT_PS2={int(arguments.device_profile == 'ps2')}",
                               f"-DKOBOX_BOOT_BLOCK={int(arguments.device_profile in ('usb-storage', 'nvme'))}",
                               f"-DKOBOX_BOOT_AUDIO={int(arguments.device_profile == 'virtio-sound')}",
+                              f"-DKOBOX_BOOT_POWER={int(arguments.device_profile in ('acpi-power', 'i2c-touchpad'))}",
                               f"-DKOBOX_BOOT_FS={int(arguments.device_profile == 'storage')}"]
     if arguments.with_gates:
         arguments.extra_cflags.append("-DKOBOX_RUNTIME_GATES=1")
@@ -538,13 +552,25 @@ def build_inputs(arguments):
         arguments, ["vmlinux.a", "vmlinux.o"], build_targets=["vmlinux_o"]
     )
     common_cflags = arguments.extra_cflags
-    for source_object, flags in MACHINE_COMPILE_OVERLAYS.items():
+    overlays = dict(MACHINE_COMPILE_OVERLAYS)
+    if arguments.device_profile in ("acpi-power", "i2c-touchpad"):
+        overlays["drivers/acpi/ec.o"] = (
+            "-include", str(SCRIPT_DIR / "include/kobox/power_ec_io.h"),
+        )
+    for source_object, flags in overlays.items():
         if source_object == "arch/x86/kernel/traps.o":
             trap_source = (arguments.source_tree / "arch/x86/kernel/traps.c").read_text()
             if trap_source.count("TASK_SIZE_MAX") != 2 or trap_source.count("if (addr < TASK_SIZE_MAX)") != 2:
                 raise BootBuildError("upstream trap address checks changed; review the hosted text overlay")
-        arguments.extra_cflags = [*common_cflags, *flags]
-        memory.compile_linux_objects(arguments, [source_object])
+        if source_object == "drivers/acpi/ec.o":
+            # ec.c defines pr_fmt itself. Its forced I/O header must never
+            # reach Kbuild's prerequisite objects such as asm-offsets.o.
+            arguments.extra_cflags = common_cflags
+            memory.compile_linux_objects(arguments, [source_object],
+                extra_make_args=["CFLAGS_ec.o=" + " ".join(flags)])
+        else:
+            arguments.extra_cflags = [*common_cflags, *flags]
+            memory.compile_linux_objects(arguments, [source_object])
     arguments.extra_cflags = common_cflags
     if provider.canonical_object_order(arguments.provider_build_dir, arguments.ar) != objects:
         raise BootBuildError("Kbuild changed canonical core membership or input order")
@@ -582,7 +608,7 @@ def build_inputs(arguments):
         "linux": identity,
         "required_memory_config": list(REQUIRED_MEMORY_CONFIG),
         "extra_cflags": arguments.extra_cflags,
-        "machine_compile_overlays": MACHINE_COMPILE_OVERLAYS,
+        "machine_compile_overlays": overlays,
         "linker_script": {
             "source": "kobox/boot/runtime.lds.S",
             "source_sha256": memory.sha256(
@@ -608,7 +634,8 @@ def compile_hosted_modules(arguments):
     expected = {"usb-hid": "usb-hid-xhci", "usb-storage": "usb-storage-xhci",
                 "nvme": "nvme", "virtio-net": "virtio-net",
                 "network": "network", "wifi": "wifi", "amdgpu": "amdgpu", "i915": "i915", "storage": "storage",
-                "virtio-sound": "virtio-sound", "ps2": "ps2"}
+                "virtio-sound": "virtio-sound", "ps2": "ps2", "acpi-power": "acpi-power",
+                "i2c-touchpad": "i2c-touchpad"}
     if inventory.get("format") != "kobox-linux-driver-closure-inventory-dev" or \
             inventory.get("profile") != expected.get(arguments.device_profile):
         raise BootBuildError("hosted module inventory does not match the runtime profile")
@@ -685,6 +712,9 @@ def compile_hosted_modules(arguments):
                 adapter = task.compile_support(arguments, "kobox/gem/i915_mapping.c")
                 display_trace = task.compile_support(arguments, "kobox/gem/i915_display_trace.c")
                 rps_trace = task.compile_support(arguments, "kobox/gem/i915_rps_trace.c")
+                memory_region = task.compile_support(arguments, "kobox/gem/i915_memory_region.c")
+                pt_stash = task.compile_support(arguments, "kobox/gem/i915_pt_stash.c")
+                dsb_cache = task.compile_support(arguments, "kobox/gem/i915_dsb_cache.c")
                 vmap_cache = task.compile_support(arguments, "kobox/gem/i915_vmap_cache.c")
             finally:
                 arguments.extra_cflags = saved_flags
@@ -696,8 +726,21 @@ def compile_hosted_modules(arguments):
                       "--wrap=drm_crtc_arm_vblank_event",
                       "--wrap=intel_rps_driver_register",
                       "--wrap=intel_rps_driver_unregister",
+                      "--wrap=intel_dsb_prepare", "--wrap=intel_dsb_wait",
+                      "--wrap=intel_dsb_buffer_create", "--wrap=intel_dsb_buffer_cleanup",
+                      "--wrap=intel_display_driver_remove", "--wrap=intel_display_driver_suspend",
                       "--wrap=vmap", "--wrap=vunmap",
-                      source, adapter, display_trace, rps_trace, vmap_cache])
+                      "--wrap=i915_gem_execbuffer2_ioctl", "--wrap=i915_vm_map_pt_stash",
+                      "--wrap=i915_vm_free_pt_stash", "--wrap=intel_memory_region_create",
+                      source, adapter, display_trace, rps_trace, vmap_cache, dsb_cache, pt_stash, memory_region])
+            shutil.copy2(source.with_suffix(".mod"), staged.with_suffix(".mod"))
+            source = staged
+        if arguments.device_profile == "i915" and name == "drivers/gpu/drm/drm.o":
+            adapter = task.compile_support(arguments, "kobox/boot/drm_hotplug.c")
+            staged = arguments.output_dir / ".owned-modules" / name
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            task.run([arguments.ld, "-r", "-o", staged, "--wrap=kobject_uevent_env",
+                      source, adapter])
             shutil.copy2(source.with_suffix(".mod"), staged.with_suffix(".mod"))
             source = staged
         module_inputs[name] = source
@@ -781,7 +824,7 @@ def parse_arguments():
     parser.add_argument("--fs-executor-bench", action="store_true",
                         help="Compare private executor intake/recycle against worker-only submit/collect")
     parser.add_argument("--device-profile", choices=("gpu", "usb-hid", "usb-storage", "nvme",
-                                                     "virtio-net", "network", "wifi", "amdgpu", "i915", "storage", "virtio-sound", "ps2"),
+                                                     "virtio-net", "network", "wifi", "amdgpu", "i915", "storage", "virtio-sound", "ps2", "acpi-power", "i2c-touchpad", "console"),
                         default="gpu", help="Select a hosted device profile")
     parser.add_argument("--drm-exec-profile", action="store_true",
                         help="Opt-in bounded EXECBUFFER stage timing in the owned DRM bridge")

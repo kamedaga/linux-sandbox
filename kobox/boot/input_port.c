@@ -35,9 +35,14 @@ struct kobox_linux_input_port {
 	int notify_error;
 };
 
-static const struct input_device_id usb_input_ids[] = {
+static const struct input_device_id input_ids[] = {
 #if defined(KOBOX_BOOT_PS2) && KOBOX_BOOT_PS2
 	{ .flags = INPUT_DEVICE_ID_MATCH_BUS, .bustype = BUS_I8042 },
+#elif defined(KOBOX_BOOT_POWER) && KOBOX_BOOT_POWER
+	{ .flags = INPUT_DEVICE_ID_MATCH_BUS, .bustype = BUS_I2C },
+	{ .flags = INPUT_DEVICE_ID_MATCH_BUS | INPUT_DEVICE_ID_MATCH_KEYBIT,
+	  .bustype = BUS_HOST,
+	  .keybit = { [BIT_WORD(KEY_BRIGHTNESSUP)] = BIT_MASK(KEY_BRIGHTNESSUP) } },
 #else
 	{ .flags = INPUT_DEVICE_ID_MATCH_BUS, .bustype = BUS_USB },
 #endif
@@ -111,7 +116,7 @@ static unsigned int on_events(struct input_handle *handle,
 			else
 				source->info.key_state[code / 64] &= ~(1ULL << (code % 64));
 		} else if (type == EV_ABS && code < ABS_CNT) {
-			source->info.abs_value[code] = value;
+			source->info.abs[code].value = value;
 		} else if (type == EV_LED && code < LED_CNT) {
 			if (value)
 				source->info.led_state |= 1ULL << code;
@@ -168,8 +173,15 @@ static int connect_source(struct input_handler *handler, struct input_dev *dev,
 	source->info.snd_state = dev->snd[0];
 	source->info.sw_state = dev->sw[0];
 	if (dev->absinfo)
-		for (unsigned int axis = 0; axis < ABS_CNT; axis++)
-			source->info.abs_value[axis] = dev->absinfo[axis].value;
+		for (unsigned int axis = 0; axis < ABS_CNT; axis++) {
+			const struct input_absinfo *info = &dev->absinfo[axis];
+			source->info.abs[axis].value = info->value;
+			source->info.abs[axis].minimum = info->minimum;
+			source->info.abs[axis].maximum = info->maximum;
+			source->info.abs[axis].fuzz = info->fuzz;
+			source->info.abs[axis].flat = info->flat;
+			source->info.abs[axis].resolution = info->resolution;
+		}
 	result = input_register_handle(&source->handle);
 	if (result)
 		goto free_source;
@@ -249,7 +261,7 @@ int kobox_linux_input_port_open(struct kobox_linux_input_port **out)
 	port->handler.connect = connect_source;
 	port->handler.disconnect = disconnect_source;
 	port->handler.name = "kobox-usb-input";
-	port->handler.id_table = usb_input_ids;
+	port->handler.id_table = input_ids;
 	result = input_register_handler(&port->handler);
 	if (result) {
 		kvfree(port->records);

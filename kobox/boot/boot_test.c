@@ -77,6 +77,7 @@ static int (*verify_exec)(const struct kobox_exec_test *, struct kobox_exec_repo
 static struct kobox_linux_module_image exec_image;
 static struct kobox_posix_vm_service *exec_vm_service;
 static int (*verify_vfs)(struct kobox_linux_vfs_report *report);
+static int (*verify_vt)(void);
 static int (*verify_fs_port)(const struct kobox_fs_image *,
 			     struct kobox_fs_port_report *);
 static int (*verify_fs_shared)(void);
@@ -416,6 +417,16 @@ static void kernel_main(void *argument)
 			status, irq.vectors, irq.deliveries, irq.cpu_mask, irq.modes, irq.rounds,
 			irq.masks, irq.migrations, irq.rollbacks, irq.synchronizations, irq.stale,
 			irq.dma, irq.pending_free, (unsigned long long)irq.warnings, irq.line, irq.drained);
+		if (length > 0 && (size_t)length < sizeof(message))
+			(void)write(STDERR_FILENO, message, length);
+		if (kobox_posix_notifications_restore(notification_mask))
+			__builtin_trap();
+	}
+	if (!status && verify_vt) {
+		status = verify_vt();
+		if (kobox_posix_notifications_save(&notification_mask))
+			__builtin_trap();
+		length = snprintf(message, sizeof(message), "VT Gate: status=%d\n", status);
 		if (length > 0 && (size_t)length < sizeof(message))
 			(void)write(STDERR_FILENO, message, length);
 		if (kobox_posix_notifications_restore(notification_mask))
@@ -904,7 +915,8 @@ int kobox_boot_test_run(int argc, char **argv,
 					!strcmp(argv[2], "--vm-probe-lifetime") ||
 					!strcmp(argv[2], "--vm-probe-death") ||
 					!strcmp(argv[2], "--vm-probe-rollback"))) ||
-	      (argc == 3 && (!strcmp(argv[2], "--fs-shared") ||
+	      (argc == 3 && (!strcmp(argv[2], "--vt") ||
+				!strcmp(argv[2], "--fs-shared") ||
 				!strcmp(argv[2], "--timed-wait") ||
 					!strcmp(argv[2], "--dma-xarray") ||
 					!strcmp(argv[2], "--rcu") ||
@@ -1066,6 +1078,11 @@ int kobox_boot_test_run(int argc, char **argv,
 		address = core->lookup(core->loader, "kobox_linux_client_task_verify");
 		CHECK(address);
 		memcpy(&verify_client_task, &address, sizeof(verify_client_task));
+	}
+	if (argc == 3 && !strcmp(argv[2], "--vt")) {
+		address = core->lookup(core->loader, "kobox_linux_vt_verify");
+		CHECK(address);
+		memcpy(&verify_vt, &address, sizeof(verify_vt));
 	}
 	if (argc == 3 && (!strcmp(argv[2], "--vfs") || !strcmp(argv[2], "--all"))) {
 		address = core->lookup(core->loader, "kobox_linux_vfs_verify");

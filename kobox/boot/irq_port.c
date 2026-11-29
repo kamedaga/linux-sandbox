@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "irq_host.h"
+#if KOBOX_BOOT_POWER
+#include "power_tables.h"
+#endif
 #include "../arch/x86_64/host_call.h"
 #if defined(KOBOX_BOOT_PS2) && KOBOX_BOOT_PS2
 #include "ps2_port.h"
@@ -41,6 +44,44 @@ extern void kobox_net_perf_irq_mark(void) __attribute__((weak));
 #endif
 static LIST_HEAD(irq_ports);
 static DEFINE_MUTEX(irq_ports_lock);
+
+#if KOBOX_BOOT_POWER && KOBOX_BOOT_INPUT
+/* ACPI owns the firmware GSI lookup. A granted PCI function already has
+ * an irqdomain descriptor for that line; x86's native enable hook would
+ * replace it with an IRQ in the guest IOAPIC that cannot receive events. */
+static int granted_wired_irq(struct pci_dev *dev)
+{
+	struct kobox_linux_irq_port *port;
+	int irq = -ENOENT;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(port, &irq_ports, list)
+		if (port->device == dev) {
+			irq = port->intx;
+			break;
+		}
+	rcu_read_unlock();
+	return irq;
+}
+
+int __real_acpi_pci_irq_enable(struct pci_dev *dev);
+void __real_acpi_pci_irq_disable(struct pci_dev *dev);
+
+int __wrap_acpi_pci_irq_enable(struct pci_dev *dev)
+{
+	int irq = granted_wired_irq(dev);
+
+	if (irq < 0)
+		return __real_acpi_pci_irq_enable(dev);
+	return irq && dev->irq == irq ? 0 : -ENXIO;
+}
+
+void __wrap_acpi_pci_irq_disable(struct pci_dev *dev)
+{
+	if (granted_wired_irq(dev) < 0)
+		__real_acpi_pci_irq_disable(dev);
+}
+#endif
 
 static void mask(struct irq_data *data)
 {
@@ -298,6 +339,10 @@ void kobox_linux_irq_dispatch(unsigned int cpu)
 
 	if (!in_hardirq() || !irqs_disabled() || cpu != raw_smp_processor_id())
 		panic("host device IRQ outside its CPU execution domain\n");
+#if KOBOX_BOOT_POWER
+	if (cpu == 0)
+		kobox_power_sci_dispatch();
+#endif
 #if defined(KOBOX_BOOT_PS2) && KOBOX_BOOT_PS2
 	if (cpu == 0)
 		(void)kobox_linux_ps2_irq_dispatch();

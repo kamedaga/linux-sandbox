@@ -28,7 +28,7 @@ def main():
     parser.add_argument("--generator-dir", type=pathlib.Path,
                         help="keep host-only generator sources/tools outside the published package")
     parser.add_argument("--profile", choices=("network", "wifi", "amdgpu", "i915",
-                                              "usb-storage-xhci", "nvme", "storage", "virtio-sound", "ps2"),
+                                              "usb-storage-xhci", "nvme", "storage", "virtio-sound", "ps2", "acpi-power", "i2c-touchpad"),
                         default="network")
     parser.add_argument("--extension-module", action="append", type=pathlib.Path,
                         default=[], help="Kobox module built against this canonical core")
@@ -136,11 +136,28 @@ def main():
             (index, int(index > 1), flags, len(data),
              c_bytes(hashlib.sha256(data).digest()), json.dumps(name), len(name)))
     edge_lines = [f"  {{{consumer}, {provider}}}," for consumer, provider in edges]
-    binding_lines = [f"  {{1, {node}}}," for node in range(1, len(names) + 1)]
+    schemas = {
+        "ps2": ["PLATFORM_DEVICE"],
+        "acpi-power": ["ACPI_POWER"],
+        "i2c-touchpad": ["ACPI_POWER", "PCI_FUNCTION"],
+    }.get(args.profile, ["PCI_FUNCTION"])
+    if args.ram_root:
+        schemas = []
+    includes = [f"#include <kobox2/{schema.lower()}_layout.h>" for schema in schemas]
+    resources = []
+    binding_lines = []
+    for slot, schema in enumerate(schemas, start=1):
+        resources.append(f"""  {{.slot_id={slot}, .type=KB2_CLOSURE_RESOURCE_DEVICE,
+        .minimum_count=1, .maximum_count=1,
+        .required_rights=KB2_{schema}_REQUIRED_RIGHTS,
+        .maximum_rights=KB2_{schema}_REQUIRED_RIGHTS,
+        .flags=KB2_CLOSURE_RESOURCE_FLAG_REQUIRED | KB2_CLOSURE_RESOURCE_FLAG_SHARED,
+        .interface_schema_digest=KB2_{schema}_SCHEMA_SHA256_BYTES}},""")
+        binding_lines.extend(f"  {{{slot}, {node}}}," for node in range(1, len(names) + 1))
     c_source = """/* Generated from a canonical Linux PCI closure; do not edit. */
 #include <kobox2/closure_manifest.h>
 #include <kobox2/closure.h>
-#include <kobox2/pci_function_layout.h>
+%s
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -154,14 +171,11 @@ static const kb2_closure_manifest_dependency_t dependencies[] = {
 static const kb2_closure_manifest_binding_t bindings[] = {
 %s
 };
-static const kb2_closure_manifest_resource_t resource = {
-  .slot_id=1, .type=KB2_CLOSURE_RESOURCE_DEVICE,
-  .minimum_count=1, .maximum_count=1,
-  .required_rights=KB2_PCI_FUNCTION_REQUIRED_RIGHTS,
-  .maximum_rights=KB2_PCI_FUNCTION_REQUIRED_RIGHTS,
-  .flags=KB2_CLOSURE_RESOURCE_FLAG_REQUIRED | KB2_CLOSURE_RESOURCE_FLAG_SHARED,
-  .interface_schema_digest=KB2_PCI_FUNCTION_SCHEMA_SHA256_BYTES,
+static const kb2_closure_manifest_resource_t resources[] = {
+%s
 };
+static size_t resource_count = %d;
+static size_t binding_count = %d;
 static void *allocate(void *context, size_t size) {
   (void)context;
   return malloc(size);
@@ -193,13 +207,13 @@ static int validate_closure(void) {
        i < sizeof(dependencies)/sizeof(dependencies[0]); ++i)
     status = kb2_closure_builder_add_dependency(builder,
       dependencies[i].consumer_node_id, dependencies[i].provider_node_id);
-  if (status == KB2_STATUS_OK)
-    status = kb2_closure_builder_add_resource(builder, 1, KB2_RESOURCE_DEVICE,
-      resource.interface_schema_digest, 32, 1, 1,
-      KB2_PCI_FUNCTION_REQUIRED_RIGHTS, KB2_PCI_FUNCTION_REQUIRED_RIGHTS,
-      KB2_RESOURCE_REQUIRED | KB2_RESOURCE_SHARED);
-  for (size_t i = 0; status == KB2_STATUS_OK &&
-       i < sizeof(bindings)/sizeof(bindings[0]); ++i)
+  for (size_t i = 0; status == KB2_STATUS_OK && i < resource_count; ++i) {
+    const kb2_closure_manifest_resource_t *r = &resources[i];
+    status = kb2_closure_builder_add_resource(builder, r->slot_id, KB2_RESOURCE_DEVICE,
+      r->interface_schema_digest, 32, r->minimum_count, r->maximum_count,
+      r->required_rights, r->maximum_rights, KB2_RESOURCE_REQUIRED | KB2_RESOURCE_SHARED);
+  }
+  for (size_t i = 0; status == KB2_STATUS_OK && i < binding_count; ++i)
     status = kb2_closure_builder_bind_resource(builder,
       bindings[i].slot_id, bindings[i].node_id);
   if (status == KB2_STATUS_OK)
@@ -214,8 +228,8 @@ int main(int argc, char **argv) {
     .artifacts=artifacts, .artifact_count=sizeof(artifacts)/sizeof(artifacts[0]),
     .dependencies=dependencies,
     .dependency_count=sizeof(dependencies)/sizeof(dependencies[0]),
-    .resources=&resource, .resource_count=1,
-    .bindings=bindings, .binding_count=sizeof(bindings)/sizeof(bindings[0]),
+    .resources=resource_count ? resources : NULL, .resource_count=resource_count,
+    .bindings=binding_count ? bindings : NULL, .binding_count=binding_count,
   };
   size_t size = 0;
   if (kb2_closure_manifest_encoded_size(&source, &size) != KB2_PROTOCOL_OK || size > 8192)
@@ -232,19 +246,11 @@ int main(int argc, char **argv) {
   int ok = fwrite(bytes, 1, size, file) == size && fclose(file) == 0;
   return ok ? 0 : 7;
 }
-""" % ("\n".join(artifact_lines), "\n".join(edge_lines), "\n".join(binding_lines))
-    if args.ram_root:
-        c_source = c_source.replace("if (status == KB2_STATUS_OK)\n    status = kb2_closure_builder_add_resource", "if (0 && status == KB2_STATUS_OK)\n    status = kb2_closure_builder_add_resource")
-        c_source = c_source.replace("  for (size_t i = 0; status == KB2_STATUS_OK &&\n       i < sizeof(bindings)/sizeof(bindings[0]); ++i)", "  if (0) for (size_t i = 0; status == KB2_STATUS_OK &&\n       i < sizeof(bindings)/sizeof(bindings[0]); ++i)")
-        c_source = c_source.replace(".resources=&resource, .resource_count=1,", ".resources=NULL, .resource_count=0,")
-        c_source = c_source.replace(".bindings=bindings, .binding_count=sizeof(bindings)/sizeof(bindings[0]),", ".bindings=NULL, .binding_count=0,")
+""" % ("\n".join(includes), "\n".join(artifact_lines), "\n".join(edge_lines),
+       "\n".join(binding_lines) or "  {0},", "\n".join(resources) or "  {0},",
+       len(resources), len(binding_lines))
     generator_dir = args.generator_dir or output
     generator_dir.mkdir(parents=True, exist_ok=True)
-    if args.profile == "ps2":
-        # A platform controller has neither PCI identity nor DMA authority.
-        # Keep the manifest's interface digest distinct from a PCI function.
-        c_source = c_source.replace('kobox2/pci_function_layout.h', 'kobox2/platform_device_layout.h')
-        c_source = c_source.replace('KB2_PCI_FUNCTION_', 'KB2_PLATFORM_DEVICE_')
     generated = generator_dir / f"{args.profile}-manifest-generator.c"
     generated.write_text(c_source)
     encoder = generator_dir / f"{args.profile}-manifest-generator"

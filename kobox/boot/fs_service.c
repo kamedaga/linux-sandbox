@@ -292,6 +292,13 @@ int kobox_linux_fs_service_shared_bind(struct kobox_linux_fs_service *service,
 	return service ? kobox_linux_fs_shared_bind(service->shared, ops) : -EINVAL;
 }
 
+int kobox_linux_fs_service_shared_fault(struct kobox_linux_fs_service *service,
+	u64 id, u64 generation, u64 request, u64 offset)
+{
+	return service ? kobox_linux_fs_shared_fault(service->shared, id, generation,
+		request, offset) : -EINVAL;
+}
+
 int kobox_linux_fs_service_shared_close(struct kobox_linux_fs_service *service)
 {
 	return service ? kobox_linux_fs_shared_close(service->shared) : 0;
@@ -1056,10 +1063,18 @@ static int fs_request_prepare(struct kobox_linux_fs_request *job,
 			if (kb2_fs_request_policy(decoded, &required) !=
 			    KB2_FS_OPERATION_DATA)
 				reply->result = -EPERM;
-			else if (required & ~rights)
-				reply->result = -EACCES;
-			if (!reply->result)
+			else if ((required & ~rights) == KB2_FILESYSTEM_RIGHT_WRITE &&
+				 (decoded->opcode == KB2_FILESYSTEM_OP_WRITE ||
+				  decoded->opcode == KB2_FILESYSTEM_OP_PWRITE)) {
 				reply->result = fs_request_bind_files(job);
+				if (!reply->result &&
+				    !kobox_linux_fs_private_memfd(&job->files, cred))
+					reply->result = -EACCES;
+			} else if (required & ~rights) {
+				reply->result = -EACCES;
+			} else {
+				reply->result = fs_request_bind_files(job);
+			}
 		}
 	}
 	/* Admission includes operand pins and policy, not just client lookup.

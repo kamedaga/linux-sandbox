@@ -20,6 +20,10 @@ struct kobox_linux_fs_shared_ops {
 	uint64_t budget_bytes;
 	int (*create)(void *, uint64_t client, uint64_t sequence,
 		const uint64_t *pages, size_t count, uint64_t flags, uint64_t *id);
+	int (*create_lazy)(void *, uint64_t client, uint64_t sequence,
+		const uint64_t *pages, size_t count, uint64_t flags, uint64_t *id);
+	int (*supply)(void *, uint64_t id, uint64_t generation, uint64_t request,
+		uint64_t offset, uint64_t pfn);
 	int (*refresh)(void *, uint64_t id, const uint64_t *pages, size_t count);
 	/* Exact logical-page bitmap. Failure preserves native dirty inventory;
 	 * Linux must retain pins and retry rather than acknowledge writeback. */
@@ -70,6 +74,8 @@ int kobox_linux_fs_shared_leave(struct kobox_linux_fs_shared *, bool refresh,
  */
 bool kobox_linux_fs_shared_add_seals(struct kobox_linux_fs_shared *,
 	struct file *, unsigned long argument, long *result);
+int kobox_linux_fs_shared_fault(struct kobox_linux_fs_shared *, u64 id,
+	u64 generation, u64 request, u64 offset);
 int kobox_linux_fs_shared_export(struct kobox_linux_fs_shared *, struct file *,
 	u64 client, u64 sequence, u64 offset, u64 length, u64 flags, u32 prot,
 	u64 *id, u64 *file_size);

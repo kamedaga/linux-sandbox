@@ -323,6 +323,16 @@ def validate_profile(profile):
         expected_slots = (
             (1, "platform-controller", "kobox2.platform-device", "device", 7, 1, True),
         )
+    elif profile["name"] in ("acpi-power", "i2c-touchpad"):
+        expected_slots = (
+            (1, "acpi-power-controller", "kobox2.acpi-power-controller",
+             "device", 7, 1, False),
+        )
+        if profile["name"] == "i2c-touchpad":
+            expected_slots += (
+                (2, "pci-function", "kobox2.pci-function", "device", 7, 1, True),
+                (3, "irq-endpoint", "kobox2.irq-endpoint", "notification", 1, 2048, False),
+            )
     slots = profile["resource_slots"]
     if not isinstance(slots, list) or len(slots) != len(expected_slots):
         raise ClosureError("profile has an incomplete device resource slot set")

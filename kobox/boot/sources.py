@@ -34,7 +34,7 @@ GPU_SOURCES = (
     "kobox/boot/drm_service.c",
 )
 
-USB_INPUT_SOURCES = (
+INPUT_SOURCES = (
     "kobox/boot/input_port.c",
 )
 
@@ -55,6 +55,7 @@ FS_SOURCES = (
     "kobox/boot/fs_bench.c",
     "kobox/boot/fs_exec.c",
     "kobox/boot/fs_mount.c",
+    "kobox/boot/fs_backlight.c",
     "../protocol/src/filesystem.c",
 )
 
@@ -66,6 +67,7 @@ ARCH_SOURCES = (
 )
 
 GATE_SOURCES = (
+    "kobox/boot/vt_gate.c",
     "kobox/boot/exception_gate.c",
     "kobox/boot/drm_file_gate.c",
     "kobox/tests/gates/task_smp.c",
@@ -95,21 +97,26 @@ GATE_SOURCES = (
     "kobox/boot/irq_gate.c",
 )
 
-def support_sources(with_gates, device_profile="gpu"):
+def support_sources(with_gates, device_profile="gpu", with_vt=False):
     if device_profile not in ("gpu", "usb-hid", "usb-storage", "nvme",
-                              "virtio-net", "network", "wifi", "amdgpu", "i915", "storage", "virtio-sound", "ps2"):
+                              "virtio-net", "network", "wifi", "amdgpu", "i915", "storage", "virtio-sound", "ps2", "acpi-power", "i2c-touchpad", "console"):
         raise ValueError(f"unsupported device profile: {device_profile}")
     gpu = device_profile in ("gpu", "amdgpu", "i915")
     gates = GATE_SOURCES if gpu else tuple(
         source for source in GATE_SOURCES if source != "kobox/boot/drm_file_gate.c")
     device_sources = (GPU_SOURCES if gpu else
-                      USB_INPUT_SOURCES + BLOCK_SOURCES if device_profile == "usb-storage" else
-                      USB_INPUT_SOURCES if device_profile == "usb-hid" else
-                      USB_INPUT_SOURCES + ("kobox/boot/ps2_port.c",) if device_profile == "ps2" else
+                      INPUT_SOURCES + BLOCK_SOURCES if device_profile == "usb-storage" else
+                      INPUT_SOURCES if device_profile in ("usb-hid", "i2c-touchpad") else
+                      INPUT_SOURCES + ("kobox/boot/ps2_port.c",) if device_profile == "ps2" else
                       BLOCK_SOURCES if device_profile == "nvme" else
                       NET_SOURCES if device_profile in ("virtio-net", "network", "wifi") else
                       ("kobox/boot/audio_port.c",) if device_profile == "virtio-sound" else ())
+    if device_profile == "i915":
+        device_sources += ("kobox/boot/i915_dma_sg.c",)
     fs_sources = FS_SOURCES if device_profile == "storage" else ()
+    if device_profile in ("acpi-power", "i2c-touchpad"):
+        device_sources += ("kobox/boot/power_tables.c", "kobox/boot/power_acpi.c",
+                           "kobox/boot/power_monitor.c")
     if device_profile == "wifi":
         device_sources += ("kobox/boot/user_process.c", "kobox/boot/entropy_port.c",
                            "kobox/boot/wifi_control.c", "kobox/boot/wifi_service.c")
@@ -123,4 +130,5 @@ def support_sources(with_gates, device_profile="gpu"):
                        "kobox/boot/fs_shared_gate.c",
                        "kobox/boot/fs_worker_gate.c", "kobox/boot/lifecycle_gate.c")
     return (COMMON_SOURCES + ARCH_SOURCES + device_sources + fs_sources +
+            (("kobox/boot/vt_service.c",) if with_vt else ()) +
             (gates if with_gates else ()))

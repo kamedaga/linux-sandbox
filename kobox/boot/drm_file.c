@@ -7,6 +7,7 @@
 #include "diagnostic.h"
 #include "dma_host.h"
 #include "drm_memory_policy.h"
+#include "../memory/reporting.h"
 #include "drm_time.h"
 #include "../task/time_port.h"
 #include "../arch/x86_64/host_call.h"
@@ -418,6 +419,7 @@ free_file:
 /* Only typed DRM bridge callers select commands and construct arguments.
  * Native uaccess accepts these private buffers; it does not validate peers.
  */
+
 static int private_ioctl(struct kobox_linux_drm_file *file, unsigned int cmd,
 			 void *argument)
 {
@@ -527,6 +529,29 @@ out:
     return error;
 }
 
+#if KOBOX_BOOT_I915
+static u64 i915_missing_backing_bytes(struct drm_file *, u32 handle, size_t capacity);
+
+static void i915_prepare_exec_backing(struct drm_file *file,
+    const struct drm_i915_gem_exec_object2 *objects, u32 count)
+{
+    u64 missing = 0;
+    for (u32 i = 0; i < count; ++i) {
+        u64 bytes = i915_missing_backing_bytes(file, objects[i].handle, SIZE_MAX);
+        if (check_add_overflow(missing, bytes, &missing))
+            return;
+    }
+    if (missing) {
+        /* First GPU use can pin shmem that was never CPU mapped. i915's
+         * retry-may-fail allocator can return before the guest OOM notifier.
+         * Supply outside the driver locks; the ioctl retains its own checks. */
+        u64 required = kobox_drm_memory_required(missing, drm_is_render_client(file));
+        if (required)
+            kobox_linux_resident_ensure_free(DIV_ROUND_UP_ULL(required, PAGE_SIZE));
+    }
+}
+#endif
+
 int kobox_linux_drm_i915_execbuffer(struct kobox_linux_drm_file *file,
     const void *input,size_t bytes,void *aux,size_t aux_bytes)
 {
@@ -580,6 +605,9 @@ int kobox_linux_drm_i915_execbuffer(struct kobox_linux_drm_file *file,
     argument.cliprects_ptr=fence_count ? (unsigned long)fences : 0;
     /* The original driver consumes private UAPI records and installs real
      * dma_fences into the supplied syncobjs. Returning zero is not a fence. */
+#if KOBOX_BOOT_I915
+    i915_prepare_exec_backing(file->guard->private_data, objects, count);
+#endif
     result=private_ioctl(file,DRM_IOCTL_I915_GEM_EXECBUFFER2,&argument);
     if(result==-ERESTARTSYS) result=-EINTR;
     for(i=0;i<count;++i)
@@ -1958,6 +1986,17 @@ static int admit_backing_memory(struct kobox_linux_drm_file *file, u64 bytes)
 	if (kobox_drm_memory_admit((u64)memory.freeram * memory.mem_unit,
 				   bytes, drm_is_render_client(drm_file)))
 		return 0;
+#if KOBOX_BOOT_I915
+	/* Admission runs on the sleepable owner before entering the driver ioctl.
+	 * Supply the shortage, including the existing completion/metadata reserve. */
+	u64 required = kobox_drm_memory_required(bytes, drm_is_render_client(drm_file));
+	if (required) {
+		kobox_linux_resident_ensure_free((required - 1) / PAGE_SIZE + 1);
+		si_meminfo(&memory);
+		if ((u64)memory.freeram * memory.mem_unit >= required)
+			return 0;
+	}
+#endif
 	kobox_linux_boot_diagnostic(
 		"kobox-drm: backing admission denied bytes=%llu free-pages=%lu "
 		"shmem-pages=%lu render=%u\n", bytes, memory.freeram,
@@ -2027,6 +2066,19 @@ int kobox_linux_drm_add_fb(struct kobox_linux_drm_file *file,
 		result = private_ioctl(file, DRM_IOCTL_MODE_ADDFB, &argument);
 	if (!result)
 		framebuffer->fb_id = argument.fb_id;
+	return result;
+}
+
+int kobox_linux_drm_close_fb(struct kobox_linux_drm_file *file, u32 fb_id)
+{
+	struct drm_mode_closefb argument = {.fb_id = fb_id};
+	int result;
+
+	if (!fb_id)
+		return -EINVAL;
+	result = check_owner(file);
+	if (!result)
+		result = private_ioctl(file, DRM_IOCTL_MODE_CLOSEFB, &argument);
 	return result;
 }
 
@@ -2150,6 +2202,15 @@ int kobox_linux_drm_add_fb2(struct kobox_linux_drm_file *file,
 	return result;
 }
 
+/* Optional atomic properties whose values are process-local FDs or pointers
+ * cannot be advertised by the scalar-only atomic bridge. Let clients select
+ * implicit synchronization instead of discovering a feature we reject later. */
+static int scalar_atomic_property(const char *name)
+{
+	return strcmp(name, "IN_FENCE_FD") && strcmp(name, "OUT_FENCE_PTR") &&
+		strcmp(name, "WRITEBACK_OUT_FENCE_PTR");
+}
+
 int kobox_linux_drm_object_properties(struct kobox_linux_drm_file *file,
 		u32 object_id, u32 object_type,
 		struct kobox_linux_drm_property_value *properties,
@@ -2157,43 +2218,60 @@ int kobox_linux_drm_object_properties(struct kobox_linux_drm_file *file,
 {
 	u32 *property_ids = NULL;
 	u64 *property_values = NULL;
-	struct drm_mode_obj_get_properties argument;
-	size_t copied, index;
+	struct drm_mode_obj_get_properties argument = {
+		.obj_id = object_id, .obj_type = object_type,
+	};
+	size_t total, visible = 0, index;
 	int result;
 
 	if (!object_id || !object_type || !property_count ||
 	    (!properties && property_capacity) || property_capacity > U32_MAX)
 		return -EINVAL;
-	if (property_capacity) {
-		property_ids = kcalloc(property_capacity, sizeof(*property_ids),
-			GFP_KERNEL);
-		property_values = kcalloc(property_capacity,
-			sizeof(*property_values), GFP_KERNEL);
-		if (!property_ids || !property_values) {
-			result = -ENOMEM;
-			goto done;
-		}
-	}
-	argument = (struct drm_mode_obj_get_properties) {
-		.props_ptr = (uintptr_t)property_ids,
-		.prop_values_ptr = (uintptr_t)property_values,
-		.count_props = property_capacity,
-		.obj_id = object_id,
-		.obj_type = object_type,
-	};
 	result = check_owner(file);
+	if (!result)
+		result = private_ioctl(file, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &argument);
 	if (result)
+		return result;
+	total = argument.count_props;
+	if (!total) {
+		*property_count = 0;
+		return 0;
+	}
+	/* Count and fill must expose the same filtered list even when the caller
+	 * requests zero or fewer entries than the underlying driver publishes. */
+	property_ids = kcalloc(total, sizeof(*property_ids), GFP_KERNEL);
+	property_values = kcalloc(total, sizeof(*property_values), GFP_KERNEL);
+	if (!property_ids || !property_values) {
+		result = -ENOMEM;
 		goto done;
+	}
+	argument.props_ptr = (uintptr_t)property_ids;
+	argument.prop_values_ptr = (uintptr_t)property_values;
 	result = private_ioctl(file, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &argument);
 	if (result)
 		goto done;
-	copied = min_t(size_t, property_capacity, argument.count_props);
-	for (index = 0; index < copied; index++)
-		properties[index] = (struct kobox_linux_drm_property_value) {
-			.property_id = property_ids[index],
-			.value = property_values[index],
+	if (argument.count_props > total) {
+		result = -EAGAIN;
+		goto done;
+	}
+	for (index = 0; index < argument.count_props; index++) {
+		struct drm_mode_get_property property = {
+			.prop_id = property_ids[index],
 		};
-	*property_count = argument.count_props;
+
+		result = private_ioctl(file, DRM_IOCTL_MODE_GETPROPERTY, &property);
+		if (result)
+			goto done;
+		if (!scalar_atomic_property(property.name))
+			continue;
+		if (visible < property_capacity)
+			properties[visible] = (struct kobox_linux_drm_property_value) {
+				.property_id = property_ids[index],
+				.value = property_values[index],
+			};
+		visible++;
+	}
+	*property_count = visible;
 done:
 	kfree(property_values);
 	kfree(property_ids);
@@ -2783,6 +2861,7 @@ int kobox_linux_drm_syncobj_wait(struct kobox_linux_drm_file *file,
 		.flags = flags,
 		.deadline_nsec = fence_deadline_ns,
 	};
+	u32 single_handle;
 	u32 *handles = NULL;
 	int result;
 
@@ -2794,10 +2873,17 @@ int kobox_linux_drm_syncobj_wait(struct kobox_linux_drm_file *file,
 		return result;
 	argument.timeout_nsec = file_deadline(file, timeout_nsec);
 	argument.deadline_nsec = file_deadline(file, fence_deadline_ns);
-	result = decode_handles(handle_bytes, handle_count, &handles);
-	if (result)
-		return result;
-	argument.handles = (uintptr_t)handles;
+	if (handle_count == 1 && handle_bytes) {
+		single_handle = get_unaligned_le32(handle_bytes);
+		if (!single_handle)
+			return -EINVAL;
+		argument.handles = (uintptr_t)&single_handle;
+	} else {
+		result = decode_handles(handle_bytes, handle_count, &handles);
+		if (result)
+			return result;
+		argument.handles = (uintptr_t)handles;
+	}
 	result = private_ioctl(file, DRM_IOCTL_SYNCOBJ_WAIT, &argument);
 	if (!result)
 		*first_signaled = argument.first_signaled;
@@ -3131,6 +3217,30 @@ int kobox_linux_drm_virtgpu_wait(struct kobox_linux_drm_file *file,
 	return virtgpu_ioctl(file, DRM_IOCTL_VIRTGPU_WAIT, &argument);
 }
 
+#if KOBOX_BOOT_I915
+/* Shmem GEM creation reserves a size; the map provider pins its pages later.
+ * The handle table holds the object and its backing file during this snapshot.
+ * Carry only the missing byte count across the sleepable supply operation. */
+static u64 i915_missing_backing_bytes(struct drm_file *file, u32 handle, size_t capacity)
+{
+	struct drm_gem_object *object;
+	unsigned long flags;
+	u64 bytes = 0;
+
+	spin_lock_irqsave(&file->table_lock, flags);
+	object = idr_find(&file->object_idr, handle);
+	if (object && object->filp && !drm_gem_is_imported(object)) {
+		u64 pages = object->size >> PAGE_SHIFT;
+		unsigned long resident = READ_ONCE(object->filp->f_mapping->nrpages);
+
+		if (pages <= capacity && resident < pages)
+			bytes = (pages - resident) << PAGE_SHIFT;
+	}
+	spin_unlock_irqrestore(&file->table_lock, flags);
+	return bytes;
+}
+#endif
+
 static int map_pages(struct kobox_linux_drm_file *file,
 			      u32 handle, u32 mapping_rights, u32 cache_kind, u64 driver_offset,
 			      u64 *page_indices, size_t page_capacity,
@@ -3148,6 +3258,14 @@ static int map_pages(struct kobox_linux_drm_file *file,
 	error = check_owner(file);
 	if (error)
 		return error;
+#if KOBOX_BOOT_I915
+	u64 missing = i915_missing_backing_bytes(file->guard->private_data, handle, page_capacity);
+	if (missing) {
+		error = admit_backing_memory(file, missing);
+		if (error)
+			return error;
+	}
+#endif
 	mapping = kzalloc(sizeof(*mapping), GFP_KERNEL);
 	if (!mapping)
 		return -ENOMEM;

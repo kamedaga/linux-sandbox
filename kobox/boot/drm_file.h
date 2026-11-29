@@ -324,6 +324,8 @@ int kobox_linux_drm_dirty_fb(struct kobox_linux_drm_file *file,
 		size_t rectangle_count);
 int kobox_linux_drm_add_fb(struct kobox_linux_drm_file *file,
 		struct kobox_linux_drm_fb *framebuffer);
+int kobox_linux_drm_close_fb(struct kobox_linux_drm_file *file,
+		uint32_t fb_id);
 int kobox_linux_drm_remove_fb(struct kobox_linux_drm_file *file,
 		uint32_t fb_id);
 int kobox_linux_drm_destroy_dumb(struct kobox_linux_drm_file *file,

@@ -4,7 +4,7 @@
   "linux_tag": "v6.18.48",
   "linux_commit": "5bbb9c9f8f808710e2123f2b30f0d61d7d698f52",
   "kernel_release": "6.18.48+",
-  "config_sha256": "e2c50e7f886eb24cec3cc775b2e1094ac3226c76596cf5be9c6b1b8d2ced941d",
+  "config_sha256": "e00c10f64d6851a8ed5be1b0cac7d813ab44613b4b5da22928d38bf76e9e073a",
   "toolchain": {
     "compiler": "clang",
     "compiler_version": "18.1.8",
@@ -148,10 +148,14 @@
     "CONFIG_X86_INTEL_MEMORY_PROTECTION_KEYS": "n",
     "CONFIG_X86_VSYSCALL_EMULATION": "n",
     "CONFIG_ISA_DMA_API": "n",
+    "CONFIG_BACKLIGHT_CLASS_DEVICE": "y",
     "CONFIG_DRM_I915": "m",
     "CONFIG_DRM_I915_FORCE_PROBE": "\"\"",
     "CONFIG_DRM_I915_USERPTR": "n",
     "CONFIG_INTEL_GTT": "m",
-    "CONFIG_INTEL_MEI": "n"
+    "CONFIG_INTEL_MEI": "n",
+    "CONFIG_ACPI": "y",
+    "CONFIG_ACPI_VIDEO": "m",
+    "CONFIG_ACPI_WMI": "y"
   }
 }

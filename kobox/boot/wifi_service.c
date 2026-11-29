@@ -10,6 +10,11 @@
 #include <linux/hex.h>
 #include <linux/jiffies.h>
 #include <linux/net.h>
+#include <linux/netlink.h>
+#include <net/netlink.h>
+#include <linux/netdevice.h>
+#include <linux/nl80211.h>
+#include <linux/genetlink.h>
 #include <linux/random.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
@@ -28,7 +33,11 @@ struct kobox_linux_wifi_service {
 	u32 pending_events;
 	/* STATUS uses a separate, non-ATTACH socket. INFO never waits for a
 	 * supplicant reply and cannot consume another command's response. */
+	struct socket *bus_listener, *bus_peer;
+	unsigned long next_attach;
 	struct socket *status_socket;
+	struct socket *wiphy_socket;
+	u16 nl80211_id;
 	u64 association_epoch, status_epoch;
 	unsigned long status_deadline;
 	bool status_pending, status_needed;
@@ -43,7 +52,7 @@ static int validate_service(struct kobox_linux_wifi_service *service)
 {
 	if (!service || service->owner != current || irqs_disabled() || in_atomic())
 		return -EINVAL;
-	return service->failed || !service->control ? -EPIPE : 0;
+	return service->failed || (!service->control && !service->bus_listener) ? -EPIPE : 0;
 }
 
 static int fail_service(struct kobox_linux_wifi_service *service, int error)
@@ -123,6 +132,68 @@ static int open_status_socket(struct kobox_linux_wifi_service *service)
 	return error;
 }
 
+static int open_bus_listener(struct kobox_linux_wifi_service *service)
+{
+	struct sockaddr_un address = {.sun_family = AF_UNIX, .sun_path = "\0" KOBOX_WIFI_BUS_NAME};
+	int error = sock_create_kern(&init_net, AF_UNIX, SOCK_STREAM, 0, &service->bus_listener);
+
+	if (!error)
+		error = kernel_bind(service->bus_listener, (struct sockaddr *)&address,
+			offsetof(struct sockaddr_un, sun_path) + sizeof(KOBOX_WIFI_BUS_NAME));
+	if (!error)
+		error = kernel_listen(service->bus_listener, 1);
+	return error;
+}
+
+static void close_bus_peer(struct kobox_linux_wifi_service *service)
+{
+	if (service->bus_peer) {
+		sock_release(service->bus_peer);
+		service->bus_peer = NULL;
+	}
+}
+
+static int exchange_bus(struct kobox_linux_wifi_service *service,
+	const u8 *input, size_t length, u8 *reply, size_t capacity, size_t *received)
+{
+	u32 consumed = 0;
+	struct msghdr message = {.msg_flags = MSG_DONTWAIT | MSG_NOSIGNAL};
+	struct kvec vector;
+	int count;
+
+	if (!service->bus_listener)
+		return -EOPNOTSUPP;
+	if (capacity <= sizeof(consumed))
+		return -EMSGSIZE;
+	if (!service->bus_peer) {
+		struct socket *peer = NULL;
+		int error = kernel_accept(service->bus_listener, &peer, O_NONBLOCK);
+
+		if (error)
+			return error;
+		service->bus_peer = peer;
+	}
+	if (length) {
+		vector = (struct kvec){.iov_base = (void *)input, .iov_len = length};
+		count = kernel_sendmsg(service->bus_peer, &message, &vector, 1, length);
+		if (count < 0 && count != -EAGAIN)
+			goto disconnected;
+		if (count > 0)
+			consumed = count;
+	}
+	vector = (struct kvec){.iov_base = reply + sizeof(consumed),
+		.iov_len = capacity - sizeof(consumed)};
+	count = kernel_recvmsg(service->bus_peer, &message, &vector, 1, vector.iov_len, MSG_DONTWAIT);
+	if (!count || (count < 0 && count != -EAGAIN))
+		goto disconnected;
+	memcpy(reply, &consumed, sizeof(consumed));
+	*received = sizeof(consumed) + max(count, 0);
+	return 0;
+disconnected:
+	close_bus_peer(service);
+	return -EPIPE;
+}
+
 static int poll_control_events(struct kobox_linux_wifi_service *service)
 {
 	u32 events;
@@ -153,6 +224,18 @@ int kobox_linux_wifi_service_poll_events(struct kobox_linux_wifi_service *servic
 	if (error)
 		return error;
 	error = process_alive(service);
+	if (!error && !service->control) {
+		if (!service->bus_peer || time_before(jiffies, service->next_attach))
+			return 0;
+		service->next_attach = jiffies + msecs_to_jiffies(250);
+		error = kobox_linux_wifi_control_open(service->process, &service->control, 20);
+		if (error == -ETIMEDOUT)
+			return 0;
+		if (!error)
+			error = open_status_socket(service);
+		if (!error)
+			service->status_needed = true;
+	}
 	if (!error)
 		error = poll_control_events(service);
 	if (error)
@@ -285,12 +368,25 @@ int kobox_linux_wifi_service_open(struct kobox_linux_wifi_service **out,
 	argv[6] = "-g";
 	argv[7] = KOBOX_WIFI_CONTROL_ARGUMENT;
 	argv[8] = NULL;
+	for (index = 0; input->envp && input->envp[index]; ++index) {
+		if (strcmp(input->envp[index], KOBOX_WIFI_BUS_ENV))
+			continue;
+		error = open_bus_listener(service);
+		if (error)
+			return error;
+		argv[8] = "-u";
+		argv[9] = NULL;
+		break;
+	}
 	config = *input;
 	config.argv = argv;
 	error = kobox_linux_user_process_spawn(&config, &service->process);
 	if (error)
 		return startup_failure(service, "spawn", error, empty_configuration);
 	kobox_linux_boot_diagnostic("wifi startup phase=spawned\n");
+	/* netd can only relay the initial bus authentication after NIC startup. */
+	if (service->bus_listener)
+		return 0;
 	error = kobox_linux_wifi_control_open(service->process, &service->control, WIFI_START_MS);
 	if (error)
 		return startup_failure(service, "control-open", error, empty_configuration);
@@ -309,6 +405,134 @@ free:
 	return error;
 }
 
+/* Query the controller in the same namespace as the bound wireless device.
+ * A private unicast socket keeps replies separate from supplicant events. */
+static int wifi_family(struct kobox_linux_wifi_service *service, void *reply, size_t capacity, size_t *received)
+{
+	struct {
+		struct nlmsghdr header;
+		struct genlmsghdr generic;
+		struct nlattr attribute;
+		char name[NLA_ALIGN(sizeof("nl80211"))];
+	} request = {
+		.header = {.nlmsg_len = sizeof(request), .nlmsg_type = GENL_ID_CTRL,
+			.nlmsg_flags = NLM_F_REQUEST, .nlmsg_seq = 1},
+		.generic = {.cmd = CTRL_CMD_GETFAMILY, .version = 1},
+		.attribute = {.nla_len = NLA_HDRLEN + sizeof("nl80211"),
+			.nla_type = CTRL_ATTR_FAMILY_NAME},
+		.name = "nl80211",
+	};
+	struct sockaddr_nl kernel = {.nl_family = AF_NETLINK};
+	struct msghdr send = {.msg_name = &kernel, .msg_namelen = sizeof(kernel)};
+	struct msghdr receive = {};
+	struct kvec vector = {.iov_base = &request, .iov_len = sizeof(request)};
+	struct socket *socket;
+	int result;
+
+	if (!reply || !received || !capacity)
+		return -EINVAL;
+	*received = 0;
+	result = sock_create_kern(&init_net, AF_NETLINK, SOCK_RAW, NETLINK_GENERIC, &socket);
+	if (result)
+		return result;
+	result = kernel_sendmsg(socket, &send, &vector, 1, sizeof(request));
+	if (result != sizeof(request)) {
+		if (result >= 0)
+			result = -EIO;
+		goto out;
+	}
+	vector.iov_base = reply;
+	vector.iov_len = capacity;
+	result = kernel_recvmsg(socket, &receive, &vector, 1, capacity, MSG_DONTWAIT);
+	if (result < 0)
+		goto out;
+	if (receive.msg_flags & MSG_TRUNC) {
+		result = -EMSGSIZE;
+		goto out;
+	}
+	struct nlmsghdr *header = reply;
+	if (nlmsg_ok(header, result) && header->nlmsg_type == GENL_ID_CTRL &&
+	    nlmsg_len(header) >= GENL_HDRLEN) {
+		struct nlattr *id = nlmsg_find_attr(header, GENL_HDRLEN, CTRL_ATTR_FAMILY_ID);
+		if (id && nla_len(id) == sizeof(u16))
+			service->nl80211_id = nla_get_u16(id);
+	}
+	*received = result;
+	result = 0;
+out:
+	sock_release(socket);
+	return result;
+}
+
+static void close_wiphy(struct kobox_linux_wifi_service *service)
+{
+	if (service->wiphy_socket) {
+		sock_release(service->wiphy_socket);
+		service->wiphy_socket = NULL;
+	}
+}
+
+static int start_radio_query(struct kobox_linux_wifi_service *service, bool interface)
+{
+	struct {
+		struct nlmsghdr header;
+		struct genlmsghdr generic;
+		struct nlattr index_attribute;
+		u32 index;
+		struct nlattr split;
+	} request = {
+		.header = {.nlmsg_len = sizeof(request), .nlmsg_type = service->nl80211_id,
+			.nlmsg_flags = NLM_F_REQUEST | (interface ? NLM_F_ACK : NLM_F_DUMP), .nlmsg_seq = 1},
+		.generic = {.cmd = interface ? NL80211_CMD_GET_INTERFACE : NL80211_CMD_GET_WIPHY},
+		.index_attribute = {.nla_len = NLA_HDRLEN + sizeof(u32), .nla_type = NL80211_ATTR_IFINDEX},
+		.split = {.nla_len = NLA_HDRLEN, .nla_type = NL80211_ATTR_SPLIT_WIPHY_DUMP},
+	};
+	struct sockaddr_nl kernel = {.nl_family = AF_NETLINK};
+	struct msghdr send = {.msg_name = &kernel, .msg_namelen = sizeof(kernel)};
+	struct kvec vector = {.iov_base = &request, .iov_len = sizeof(request)};
+	struct net_device *device;
+	int result;
+
+	close_wiphy(service);
+	if (!service->nl80211_id)
+		return -ENOENT;
+	device = dev_get_by_name(&init_net, service->interface);
+	if (!device)
+		return -ENODEV;
+	if (interface) {
+		request.header.nlmsg_len -= sizeof(request.split);
+		vector.iov_len = request.header.nlmsg_len;
+	}
+	request.index = device->ifindex;
+	dev_put(device);
+	result = sock_create_kern(&init_net, AF_NETLINK, SOCK_RAW, NETLINK_GENERIC, &service->wiphy_socket);
+	if (result)
+		return result;
+	result = kernel_sendmsg(service->wiphy_socket, &send, &vector, 1, vector.iov_len);
+	if (result == vector.iov_len)
+		return 0;
+	close_wiphy(service);
+	return result < 0 ? result : -EIO;
+}
+
+static int read_wiphy(struct kobox_linux_wifi_service *service, void *reply,
+	size_t capacity, size_t *received)
+{
+	struct msghdr message = {};
+	struct kvec vector = {.iov_base = reply, .iov_len = capacity};
+	int result;
+
+	if (!service->wiphy_socket)
+		return -ENOTCONN;
+	result = kernel_recvmsg(service->wiphy_socket, &message, &vector, 1, capacity, MSG_DONTWAIT);
+	if (result >= 0 && !(message.msg_flags & MSG_TRUNC)) {
+		*received = result;
+		return 0;
+	}
+	close_wiphy(service);
+	return result < 0 ? result : -EMSGSIZE;
+}
+
 int kobox_linux_wifi_service_request(struct kobox_linux_wifi_service *service,
 	const void *request, size_t length, void *reply, size_t capacity, size_t *received)
 {
@@ -317,6 +541,50 @@ int kobox_linux_wifi_service_request(struct kobox_linux_wifi_service *service,
 
 	if (error)
 		return error;
+	if (!request || !reply || !received)
+		return -EINVAL;
+	if (length == sizeof(KOBOX_WIFI_BUS_MANAGED) - 1 &&
+	    !memcmp(request, KOBOX_WIFI_BUS_MANAGED, length)) {
+		if (!capacity)
+			return -EMSGSIZE;
+		*(u8 *)reply = !!service->bus_listener;
+		*received = 1;
+		return 0;
+	}
+	if (length >= sizeof(KOBOX_WIFI_BUS_EXCHANGE) - 1 &&
+	    !memcmp(request, KOBOX_WIFI_BUS_EXCHANGE, sizeof(KOBOX_WIFI_BUS_EXCHANGE) - 1))
+		return exchange_bus(service, (const u8 *)request + sizeof(KOBOX_WIFI_BUS_EXCHANGE) - 1,
+			length - (sizeof(KOBOX_WIFI_BUS_EXCHANGE) - 1), reply, capacity, received);
+	if (length == sizeof(KOBOX_WIFI_BUS_RESET) - 1 &&
+	    !memcmp(request, KOBOX_WIFI_BUS_RESET, length)) {
+		close_bus_peer(service);
+		*received = 0;
+		return 0;
+	}
+	if (length == sizeof(KOBOX_WIFI_NL80211_FAMILY) - 1 &&
+	    !memcmp(request, KOBOX_WIFI_NL80211_FAMILY, length))
+		return wifi_family(service, reply, capacity, received);
+	if (length == sizeof(KOBOX_WIFI_WIPHY_CLOSE) - 1 &&
+	    !memcmp(request, KOBOX_WIFI_WIPHY_CLOSE, length)) {
+		close_wiphy(service);
+		*received = 0;
+		return 0;
+	}
+	if (length == sizeof(KOBOX_WIFI_WIPHY_START) - 1 &&
+	    !memcmp(request, KOBOX_WIFI_WIPHY_START, length)) {
+		error = start_radio_query(service, false);
+		return error ?: read_wiphy(service, reply, capacity, received);
+	}
+	if (length == sizeof(KOBOX_WIFI_INTERFACE_START) - 1 &&
+	    !memcmp(request, KOBOX_WIFI_INTERFACE_START, length)) {
+		error = start_radio_query(service, true);
+		return error ?: read_wiphy(service, reply, capacity, received);
+	}
+	if (length == sizeof(KOBOX_WIFI_WIPHY_NEXT) - 1 &&
+	    !memcmp(request, KOBOX_WIFI_WIPHY_NEXT, length))
+		return read_wiphy(service, reply, capacity, received);
+	if (!service->control)
+		return -EAGAIN;
  /* PS experiments use the normal nl80211 path in the unmodified
   * supplicant; boot defaults and firmware dynamic-PS policy stay intact. */
  const char *ps_request=kobox_wifi_perf_ps_request(request,length);
@@ -350,6 +618,8 @@ int kobox_linux_wifi_service_configure(struct kobox_linux_wifi_service *service,
 
 	if (error)
 		return error;
+	if (service->bus_listener)
+		return -EBUSY;
 	if (!config || !length || length > KOBOX_WIFI_CONFIG_MAX || memchr(config, 0, length))
 		return -EINVAL;
 	kobox_linux_net_port_wifi_authorize(service->port, false);
@@ -408,6 +678,10 @@ int kobox_linux_wifi_service_close(struct kobox_linux_wifi_service *service)
 		if (error)
 			return error;
 	}
+	close_wiphy(service);
+	close_bus_peer(service);
+	if (service->bus_listener)
+		sock_release(service->bus_listener);
 	if (service->status_socket) {
 		sock_release(service->status_socket);
 		service->status_socket = NULL;

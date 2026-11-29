@@ -77,9 +77,8 @@ static void __init hosted_cpu_features(void)
 		set_cpu_cap(cpu, X86_FEATURE_XMM4_2);
 	/* CLFLUSH is an unprivileged, address-scoped coherency operation. DRM
 	 * uses it for its own pages; hiding the real capability instead selects
-	 * a privileged whole-machine WBINVD fallback. Publish only the basic
-	 * instruction and its CPUID line size, not vendor/MSR power controls or
-	 * CLFLUSHOPT alternatives absent from this execution contract. */
+	 * a privileged whole-machine WBINVD fallback. The line size is also
+	 * needed by the optional batched flush instruction below. */
 	if (edx & BIT(X86_FEATURE_CLFLUSH % 32)) {
 		unsigned int line = kobox_cpuid_clflush_size(edx, ebx, PAGE_SIZE);
 		if (!line)
@@ -95,6 +94,13 @@ static void __init hosted_cpu_features(void)
 	 * rep movsq/stosq; vendor setup is not run here, so take ERMS as it. */
 	if (cpuid_eax(0) >= 7) {
 		cpuid_count(7, 0, &eax, &ebx, &ecx, &edx);
+		/* DRM orders its flush loop with a final barrier. On CPUs that
+		 * implement CLFLUSHOPT it can issue successive cache lines
+		 * without serializing each one. Neither instruction needs MSRs
+		 * or host-managed register state. */
+		if (cpu_has(cpu, X86_FEATURE_CLFLUSH) &&
+		    (ebx & BIT(X86_FEATURE_CLFLUSHOPT % 32)))
+			set_cpu_cap(cpu, X86_FEATURE_CLFLUSHOPT);
 		if (ebx & BIT(X86_FEATURE_ERMS % 32)) {
 			set_cpu_cap(cpu, X86_FEATURE_ERMS);
 			set_cpu_cap(cpu, X86_FEATURE_REP_GOOD);

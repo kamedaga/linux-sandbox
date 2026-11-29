@@ -2,6 +2,9 @@
 
 #include "host.h"
 #include "diagnostic.h"
+#if KOBOX_BOOT_POWER
+#include "power_tables.h"
+#endif
 #include "../arch/x86_64/host_call.h"
 #include "../memory/port.h"
 #include "../memory/reporting.h"
@@ -25,6 +28,9 @@
 #include <linux/sched/signal.h>
 #include <linux/vmalloc.h>
 
+#if KOBOX_BOOT_I915 && defined(CONFIG_ACPI)
+#include <asm/acpi.h>
+#endif
 #include <asm/setup.h>
 #include <asm/smp.h>
 #include <asm/sections.h>
@@ -310,6 +316,11 @@ void __init setup_arch(char **command_line)
 		panic("hosted command line exceeds COMMAND_LINE_SIZE");
 	*command_line = boot_command_line;
 	register_console(&host_console);
+#if KOBOX_BOOT_POWER
+	status = kobox_power_acpi_init(boot_layout);
+	if (status)
+		panic("hosted ACPI table initialization failed: %d", status);
+#endif
 }
 
 static void __init host_prepare_boot_cpu(void)
@@ -399,5 +410,9 @@ int kobox_linux_boot_start(const struct kobox_linux_boot_layout *layout,
 	smp_ops.smp_cpus_done = host_cpus_done;
 	smp_ops.kick_ap_alive = kobox_linux_task_kick_cpu;
 	x86_platform.realmode_init = host_install_secondary_entry;
+#if KOBOX_BOOT_I915 && defined(CONFIG_ACPI)
+	/* The EC sandbox owns ACPICA and SCI. i915 uses the PCI OpRegion. */
+	disable_acpi();
+#endif
 	start_kernel();
 }

@@ -31,7 +31,8 @@ int kobox_linux_device_port_prepare(
 	result = kobox_linux_pci_scan(config->pci, &port->bridge);
 	if (result)
 		return result;
-	pci_assign_unassigned_bus_resources(port->bridge->bus);
+	if (port->bridge == pci_find_host_bridge(port->bridge->bus))
+		pci_assign_unassigned_bus_resources(port->bridge->bus);
 	port->pci = pci_get_slot(port->bridge->bus, config->pci->devfn);
 	if (!port->pci || port->pci->driver ||
 	    (config->expected_class &&
@@ -44,7 +45,10 @@ int kobox_linux_device_port_prepare(
 	result = kobox_linux_irq_attach(port->pci, config->irq, &port->irq);
 	if (result)
 		return result;
-	pci_bus_add_devices(port->bridge->bus);
+	if (port->bridge == pci_find_host_bridge(port->bridge->bus))
+		pci_bus_add_devices(port->bridge->bus);
+	else
+		pci_bus_add_device(port->pci);
 	return 0;
 }
 

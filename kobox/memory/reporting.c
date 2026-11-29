@@ -86,6 +86,16 @@ static DEFINE_MUTEX(resident_lock);
 static LIST_HEAD(balloon);
 static struct delayed_work supply_work;
 static u64 supply_cursor;
+static u64 managed_capacity;
+static unsigned long initial_free, initial_managed;
+static u64 held_pages;
+static unsigned long last_supply;
+
+u64 kobox_linux_resident_capacity(void)
+{
+ return managed_capacity ?: totalram_pages();
+}
+
 /* Publish admission before returning any page of a proven batch to buddy. */
 static u64 admitted_end;
 void kobox_linux_resident_assert_page(struct page *page)
@@ -145,37 +155,180 @@ static void resident_status(int status)
  kobox_linux_boot_diagnostic("kobox-resident: ALLOC supply stopped cooldown_ms=5000 pfn=%llu\n",
   (unsigned long long)supply_cursor);
 }
-static void supply_run(struct work_struct *work)
+/* resident_lock excludes the pressure worker and both supply paths. Only
+ * completed populate calls may make pages visible to the Linux allocator. */
+static unsigned int supply_batch_locked(unsigned int limit)
 {
  u64 before;
  unsigned int supplied = 0;
  int status = 0;
- (void)work;
- mutex_lock(&resident_lock);
- if (time_before(jiffies, supply_cooldown) || (!supply_warm && !resident_low())) goto out;
- supply_warm = false;
  /* Deflate held pages first; unlike first publication these are ordinary
   * allocated pages. Never use free_reserved_page for a balloon page. */
- while (supplied < KOBOX_RESIDENT_BATCH && !list_empty(&balloon)) {
+ while (supplied < limit && !list_empty(&balloon)) {
   struct page *page = list_first_entry(&balloon, struct page, lru);
-  status = resident_populate((void *)resident_memory, page_to_pfn(page), 1);
+  unsigned int order = page_private(page);
+  unsigned int count = 1U << order;
+  status = resident_populate((void *)resident_memory, page_to_pfn(page), count);
+  if (status == KOBOX_RESIDENT_ALLOC && order) {
+   /* A large restore can fail with enough native memory left for a small
+    * allocation. Split only metadata; each page still needs a successful
+    * populate before the allocator can see it. */
+   list_del_init(&page->lru);
+   set_page_private(page, 0);
+   split_page(page, order);
+   while (count) {
+    struct page *part = page + --count;
+    set_page_private(part, 0);
+    list_add(&part->lru, &balloon);
+   }
+   continue;
+  }
   if (status) break;
   list_del_init(&page->lru);
-  adjust_managed_page_count(page, 1);
-  __free_page(page);
-  ++supplied;
+  set_page_private(page, 0);
+  adjust_managed_page_count(page, count);
+  __free_pages(page, order);
+  held_pages -= count;
+  supplied += count;
  }
  before = supply_cursor;
  if (!status && !supplied)
   status = kobox_resident_supply((void *)resident_memory, &supply_cursor,
-   resident_memory->ram_size >> PAGE_SHIFT, resident_populate, resident_publish);
+   min_t(u64, resident_memory->ram_size >> PAGE_SHIFT, before + limit), resident_populate, resident_publish);
  supplied += supply_cursor - before;
+ resident_status(status);
+ if (supplied) last_supply = jiffies;
+ return supplied;
+}
+
+void kobox_linux_resident_ensure_free(u64 pages)
+{
+ u64 free, remaining;
+ bool grew = false;
+
+ if (!resident_memory || pages > resident_memory->ram_size >> PAGE_SHIFT)
+  return;
+ mutex_lock(&resident_lock);
+ free = nr_free_pages();
+ if (free < pages) {
+  /* The caller checks the buddy free count for admission. Spill cached
+   * local pages before committing more native RAM to meet that count. */
+  migrate_disable();
+  drain_local_pages(NULL);
+  migrate_enable();
+  free = nr_free_pages();
+ }
+ remaining = (resident_memory->ram_size >> PAGE_SHIFT) - supply_cursor;
+ remaining += held_pages;
+ /* Reject an impossible request before committing the entire unused tail. */
+ if (pages <= free + remaining) {
+  while (free < pages && !time_before(jiffies, supply_cooldown)) {
+   unsigned int limit = min_t(u64, KOBOX_RESIDENT_BATCH, pages - free);
+   if (!supply_batch_locked(limit))
+    break;
+   grew = true;
+   if (limit < KOBOX_RESIDENT_BATCH) {
+    /* Fresh order-zero pages can all land in the per-CPU list. Without
+     * spilling the final batch a one-page shortage can loop thousands of times. */
+    migrate_disable();
+    drain_local_pages(NULL);
+    migrate_enable();
+   }
+   cond_resched();
+   free = nr_free_pages();
+  }
+ }
+ if (grew)
+  setup_per_zone_wmarks();
+ mutex_unlock(&resident_lock);
+}
+
+/* A single tmpfs fallocate or i915 submission can exhaust the current pool.
+ * Refill from the reserved arena before Linux tries to kill a hosted task. Use
+ * the allocator retry contract used by the virtio balloon driver. */
+static int resident_oom_supply(struct notifier_block *block,
+                              unsigned long event, void *data)
+{
+ unsigned int supplied;
+ (void)block;
+ (void)event;
+ mutex_lock(&resident_lock);
+ supplied = supply_batch_locked(KOBOX_RESIDENT_BATCH);
+ if (supplied)
+  setup_per_zone_wmarks();
+ mutex_unlock(&resident_lock);
+ *(unsigned long *)data += supplied;
+ return NOTIFY_OK;
+}
+static struct notifier_block resident_oom_notifier = {
+ .notifier_call = resident_oom_supply,
+};
+
+/* Only trim capacity admitted beyond bootstrap. Keep the boot free reserve
+ * and a full supply batch for normal traffic. Prefer contiguous blocks so
+ * returning and later restoring a burst take one host call per block. */
+static void trim_idle_locked(void)
+{
+ unsigned long managed = totalram_pages(), free = nr_free_pages();
+ unsigned int budget = 4 * KOBOX_RESIDENT_BATCH;
+
+ if (time_before(jiffies, last_supply + HZ) ||
+     time_before(jiffies, balloon_cooldown) ||
+     managed <= initial_managed || free <= initial_free + KOBOX_RESIDENT_BATCH)
+  return;
+ budget = min_t(unsigned long, budget, managed - initial_managed);
+ budget = min_t(unsigned long, budget, free - initial_free - KOBOX_RESIDENT_BATCH);
+ /* Discard is synchronous with native PTE invalidation. Bound idle work
+  * per poll so a burst of free pages cannot occupy the GPU service for
+  * the duration of several large discards while new drawing work arrives. */
+ u64 deadline = ktime_get_ns() + NSEC_PER_MSEC;
+ while (budget >= 16 && !resident_low()) {
+  struct page *page;
+  struct kobox_linux_memory_range range;
+  unsigned int order = ilog2(min_t(unsigned int, budget, KOBOX_RESIDENT_BATCH));
+  int status;
+  do {
+   page = alloc_pages(GFP_NOWAIT | __GFP_NOWARN, order);
+   if (page) break;
+  } while (--order >= 4);
+  if (!page) break;
+  range = (struct kobox_linux_memory_range){page_to_pfn(page), 1U << order};
+  set_page_private(page, order);
+  adjust_managed_page_count(page, -(long)range.page_count);
+  list_add_tail(&page->lru, &balloon);
+  held_pages += range.page_count;
+  status = kobox_host_call(resident_memory->operations->discard(
+   resident_memory->ram_backing, &range, 1));
+  /* Busy pages are held just like pressure-balloon pages. Other free
+   * blocks can still be returned within this bounded poll. */
+  if (status && status != -2) {
+   if (status == -1 || status == -4)
+    panic("kobox-resident: idle discard fatal status=%d", status);
+   balloon_cooldown = jiffies + 5 * HZ;
+   break;
+  }
+  budget -= range.page_count;
+  if (ktime_get_ns() >= deadline) break;
+ }
+}
+
+static void supply_run(struct work_struct *work)
+{
+ unsigned int supplied;
+ (void)work;
+ mutex_lock(&resident_lock);
+ if (time_before(jiffies, supply_cooldown)) goto out;
+ if (!supply_warm && !resident_low()) {
+  trim_idle_locked();
+  goto out;
+ }
+ supply_warm = false;
+ supplied = supply_batch_locked(KOBOX_RESIDENT_BATCH);
  if (supplied) {
   setup_per_zone_wmarks();
   kobox_linux_boot_diagnostic("kobox-resident: populate published pages=%u next_pfn=%llu balloon_empty=%u\n",
    supplied, (unsigned long long)supply_cursor, list_empty(&balloon));
  }
- resident_status(status);
 out:
  mutex_unlock(&resident_lock);
  queue_delayed_work(system_unbound_wq, &supply_work, msecs_to_jiffies(100));
@@ -248,6 +401,8 @@ static u64 balloon_inflate(u64 requested)
   range = (struct kobox_linux_memory_range){page_to_pfn(page), 1};
   /* Remove capacity before discard. No allocator owns this page again
    * until a successful populate, even if discard reports partial failure. */
+  set_page_private(page, 0);
+  ++held_pages;
   adjust_managed_page_count(page, -1);
   list_add_tail(&page->lru, &balloon);
   ++held;
@@ -283,7 +438,13 @@ int kobox_linux_reporting_start(const struct kobox_linux_memory_layout *memory)
 			return -EINVAL;
 		resident_memory = memory;
 		supply_cursor = memory->initial_resident_size >> PAGE_SHIFT;
+		initial_free = nr_free_pages();
+		initial_managed = totalram_pages();
+		managed_capacity = initial_managed + (memory->ram_size >> PAGE_SHIFT) - supply_cursor;
 		WRITE_ONCE(admitted_end, supply_cursor);
+		int error = register_oom_notifier(&resident_oom_notifier);
+		if (error)
+			return error;
 		INIT_DELAYED_WORK(&supply_work, supply_run);
 		queue_delayed_work(system_unbound_wq, &supply_work, 0);
 		kobox_linux_boot_diagnostic("kobox-resident: started initial_pages=%llu arena_pages=%llu reporting=disabled\n",

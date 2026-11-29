@@ -6,6 +6,11 @@ struct page;
 /* Caller owns the allocation throughout this check and lease creation. This
  * asserts admission, never populates: buddy contains resident pages only. */
 void kobox_linux_resident_assert_page(struct page *page);
+/* Sleepable admission before a backing allocation. Recheck free RAM afterwards:
+ * this replenishes the general allocator and does not reserve caller-owned pages. */
+void kobox_linux_resident_ensure_free(uint64_t pages);
+/* Managed RAM at full admission, in pages, for capacity limits fixed at startup. */
+uint64_t kobox_linux_resident_capacity(void);
 int kobox_linux_reporting_start(const struct kobox_linux_memory_layout *memory);
 struct kobox_linux_pressure_result {
  uint64_t requested_pages, linux_freed_pages, reported_ok_pages;

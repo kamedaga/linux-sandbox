@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "fs_mount.h"
+#include "../memory/reporting.h"
+#include "fs_backlight.h"
 #include "fs_service.h"
 #include "fs_bench.h"
 
@@ -24,6 +26,9 @@ struct kobox_linux_fs_mount {
 	struct path root;
 	struct kobox_linux_fs_service *service;
 	unsigned int submounts;
+	bool backlight_mounted;
+	bool backlight_registered;
+	bool private_sysfs_mounted;
 };
 
 static const struct {
@@ -196,6 +201,65 @@ static int fs_unmount_path(const char *name)
 	return path_umount(&path, 0);
 }
 
+/* Only the backlight subtree enters the published root. Keep storage's
+ * PCI and block class trees in its private boot namespace. */
+static int mount_backlight_class(struct kobox_linux_fs_mount *mount)
+{
+	const char *source = "/kobox-storage-sysfs";
+	const char *target = FS_ROOT_PATH "/sys/class/backlight";
+	struct path point;
+	int error = kobox_fs_backlight_init();
+
+	if (error)
+		return error;
+	mount->backlight_registered = true;
+	error = fs_make_node(source, S_IFDIR | 0700, 0);
+	if (error && error != -EEXIST)
+		return error;
+	error = kern_path(source, LOOKUP_DIRECTORY, &point);
+	if (error)
+		return error;
+	error = path_mount(NULL, &point, "sysfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
+	path_put(&point);
+	if (error)
+		return error;
+	mount->private_sysfs_mounted = true;
+	error = fs_make_node(FS_ROOT_PATH "/sys/class", S_IFDIR | 0755, 0);
+	if (error && error != -EEXIST)
+		return error;
+	error = fs_make_node(target, S_IFDIR | 0755, 0);
+	if (error && error != -EEXIST)
+		return error;
+	error = kern_path(target, LOOKUP_DIRECTORY, &point);
+	if (error)
+		return error;
+	error = path_mount("/kobox-storage-sysfs/kernel/kobox_backlights",
+			   &point, NULL, MS_BIND, NULL);
+	path_put(&point);
+	if (!error)
+		mount->backlight_mounted = true;
+	return error;
+}
+
+/* tmpfs normally sizes itself from managed RAM. Count the as-yet unbacked
+ * tail too, so demand paging does not lower block or inode quotas. */
+static int fs_mount_tmpfs(struct path *point, const char *mode, bool root)
+{
+	u64 pages = kobox_linux_resident_capacity();
+	u64 blocks = root ? DIV_ROUND_UP_ULL(pages * 3, 4) : pages / 2;
+	/* path_mount writes the last byte, even for a short option string. */
+	char *options = (char *)get_zeroed_page(GFP_KERNEL);
+	int result;
+
+	if (!options)
+		return -ENOMEM;
+	scnprintf(options, PAGE_SIZE, "nr_blocks=%llu,nr_inodes=%llu%s%s",
+		  blocks, pages / 2, mode ? "," : "", mode ?: "");
+	result = path_mount(NULL, point, "tmpfs", MS_NOSUID | MS_NODEV, options);
+	free_page((unsigned long)options);
+	return result;
+}
+
 int kobox_linux_fs_mount_open(struct kobox_linux_fs_mount **out,
 	const struct kobox_linux_fs_mount_config *config,
 	struct pci_dev * const *devices, size_t device_count)
@@ -243,14 +307,7 @@ int kobox_linux_fs_mount_open(struct kobox_linux_fs_mount **out,
 		/* The installer imports a verified archive and stages its selected
 		 * payload here. A RAM root has no PCI authority and no persistent
 		 * namespace requiring additional tmpfs mounts. */
-		char *options = (char *)get_zeroed_page(GFP_KERNEL);
-		if (!options)
-			result = -ENOMEM;
-		else {
-			strscpy(options, "size=75%,mode=0755", PAGE_SIZE);
-			result = path_mount(NULL, &point, "tmpfs", MS_NOSUID | MS_NODEV, options);
-			free_page((unsigned long)options);
-		}
+		result = fs_mount_tmpfs(&point, "mode=0755", true);
 	} else
 		result = path_mount(FS_ROOT_NODE, &point, config->root_fstype, MS_NOATIME, NULL);
 	path_put(&point);
@@ -286,8 +343,6 @@ int kobox_linux_fs_mount_open(struct kobox_linux_fs_mount **out,
 	}
 	for (i = 0; !result && config->root_kind == KOBOX_FS_ROOT_DISK &&
 	     i < ARRAY_SIZE(fs_tmpfs_paths); i++) {
-		char *options;
-
 		result = fs_make_node(fs_tmpfs_paths[i].path, S_IFDIR | 01777, 0);
 		if (result == -EEXIST)
 			result = 0;
@@ -295,22 +350,7 @@ int kobox_linux_fs_mount_open(struct kobox_linux_fs_mount **out,
 			result = kern_path(fs_tmpfs_paths[i].path, LOOKUP_DIRECTORY, &point);
 		if (result)
 			break;
-		/* path_mount always terminates data_page[PAGE_SIZE - 1], even for
-		 * a short option string. Supply its full writable page, as the
-		 * upstream mount syscall does; kstrdup would corrupt another slab. */
-		options = fs_tmpfs_paths[i].options ?
-			(char *)get_zeroed_page(GFP_KERNEL) : NULL;
-		if (fs_tmpfs_paths[i].options && !options) {
-			path_put(&point);
-			result = -ENOMEM;
-			break;
-		}
-		if (options)
-			strscpy(options, fs_tmpfs_paths[i].options, PAGE_SIZE);
-		result = path_mount(NULL, &point, "tmpfs", MS_NOSUID | MS_NODEV,
-				    options);
-		if (options)
-			free_page((unsigned long)options);
+		result = fs_mount_tmpfs(&point, fs_tmpfs_paths[i].options, false);
 		path_put(&point);
 		if (!result)
 			mount->submounts++;
@@ -326,6 +366,8 @@ int kobox_linux_fs_mount_open(struct kobox_linux_fs_mount **out,
 		}
 	}
 	fs_leave_root(old);
+	if (!result && config->root_kind == KOBOX_FS_ROOT_DISK)
+		result = mount_backlight_class(mount);
 	if (!result) {
 		*out = mount;
 		return 0;
@@ -374,6 +416,22 @@ int kobox_linux_fs_mount_close(struct kobox_linux_fs_mount *mount)
 	 * or letting a driver's last references outlive its unload boundary. */
 	task_work_run();
 	flush_delayed_fput();
+	if (mount->backlight_mounted) {
+		result = fs_unmount_path(FS_ROOT_PATH "/sys/class/backlight");
+		if (result)
+			return result;
+		mount->backlight_mounted = false;
+	}
+	if (mount->private_sysfs_mounted) {
+		result = fs_unmount_path("/kobox-storage-sysfs");
+		if (result)
+			return result;
+		mount->private_sysfs_mounted = false;
+	}
+	if (mount->backlight_registered) {
+		kobox_fs_backlight_exit();
+		mount->backlight_registered = false;
+	}
 	if (mount->root.mnt) {
 		old = fs_enter_root(&mount->root);
 		if (IS_ERR(old))

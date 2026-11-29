@@ -353,7 +353,6 @@ int kobox_linux_lifecycle_serve(const struct kobox_linux_lifecycle *host,
 			       void *service)
 {
 	int result;
-	u64 poll_until = 0;
 	u64 monitor_after = 0;
 
 	/* One launch owner in PID 1; there is no in-process generation reuse. */
@@ -405,17 +404,9 @@ int kobox_linux_lifecycle_serve(const struct kobox_linux_lifecycle *host,
 			kobox_host_call(lifecycle.poll(lifecycle.context)) :
 			kobox_host_call(lifecycle.pending(lifecycle.context));
 		if (!result) {
-			/* A synchronous peer may publish its next request just after
-			 * the previous response. Keep the opening task available for
-			 * a bounded burst instead of switching through idle for each
-			 * request. IRQs remain enabled; scheduler work ends the poll.
-			 */
-			if (poll_until && !need_resched() &&
-			    ktime_get_mono_fast_ns() < poll_until) {
-				cpu_relax();
-				continue;
-			}
-			poll_until = 0;
+			/* poll already checked for the next request. Hand an empty
+			 * queue back to the receiver, which arms and rechecks its
+			 * wake sources before sleeping. */
 			if (lifecycle.idle)
 				kobox_host_call((lifecycle.idle(lifecycle.context), 0));
 			if (lifecycle.monitor) {
@@ -455,7 +446,6 @@ int kobox_linux_lifecycle_serve(const struct kobox_linux_lifecycle *host,
 				NSEC_PER_SEC;
 		}
 		cond_resched();
-		poll_until = ktime_get_mono_fast_ns() + 150 * NSEC_PER_USEC;
 	}
 }
 

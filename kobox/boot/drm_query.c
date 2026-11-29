@@ -55,6 +55,11 @@ static void write_u64(unsigned char *bytes, uint64_t value)
 	write_u32(bytes + 4, value >> 32);
 }
 
+enum {
+	KMS_ATOMIC_OBJECT_CAPACITY = 64,
+	KMS_ATOMIC_PROPERTY_CAPACITY = 192,
+};
+
 static int input_span(const kb2_gpu_command_t *command,
 		      const kb2_gpu_region_t *region, size_t vector_index,
 		      uint32_t argument_id, uint32_t record_schema_id,
@@ -863,7 +868,8 @@ int kobox_drm_query_prepare_profile(struct kobox_drm_query *out,
 		    command.counts[2] || command.deadline_ns)
 			return -EPROTO;
 	} else if (command.command_set_id == KB2_GPU_DRM_MODE_SET_ID &&
-		   command.command_id == KB2_GPU_DRM_MODE_COMMAND_REMOVE_FB) {
+		   (command.command_id == KB2_GPU_DRM_MODE_COMMAND_REMOVE_FB ||
+		    command.command_id == KB2_GPU_DRM_MODE_COMMAND_CLOSE_FB)) {
 		if (!data ||
 		    length != KB2_GPU_DRM_MODE_RECORD_OBJECT_ID_REQUEST_SIZE ||
 		    read_u64(data +
@@ -1031,7 +1037,8 @@ int kobox_drm_query_prepare_profile(struct kobox_drm_query *out,
 			return -EPROTO;
 		objects = read_u32(data + 20);
 		properties = read_u32(data + 24);
-		if (!objects || objects > 32 || !properties || properties > 192 ||
+		if (!objects || objects > KMS_ATOMIC_OBJECT_CAPACITY ||
+		    !properties || properties > KMS_ATOMIC_PROPERTY_CAPACITY ||
 		    input_span(&command, region, 1, 2,
 			KB2_GPU_DRM_MODE_RECORD_ATOMIC_OBJECT, 0, objects,
 			KB2_GPU_DRM_MODE_RECORD_ATOMIC_OBJECT_SIZE) ||
@@ -2280,6 +2287,12 @@ int kobox_drm_query_execute_service(const struct kobox_drm_query *query,
 			reply.length = KB2_GPU_DRM_MODE_RECORD_OBJECT_ID_RESULT_SIZE;
 		}
 	} else if (query->command_set_id == KB2_GPU_DRM_MODE_SET_ID &&
+		   query->command_id == KB2_GPU_DRM_MODE_COMMAND_CLOSE_FB) {
+		if (!api->close_fb)
+			return -EINVAL;
+		result = api->close_fb(file, read_u32(query->inline_data +
+			KB2_GPU_DRM_MODE_RECORD_OBJECT_ID_REQUEST_OBJECT_ID_OFFSET));
+	} else if (query->command_set_id == KB2_GPU_DRM_MODE_SET_ID &&
 		   query->command_id == KB2_GPU_DRM_MODE_COMMAND_REMOVE_FB) {
 		if (!api->remove_fb)
 			return -EINVAL;
@@ -2498,8 +2511,8 @@ int kobox_drm_query_execute_service(const struct kobox_drm_query *query,
 		result = api->destroy_property_blob(file, query->object_id);
 	} else if (query->command_set_id == KB2_GPU_DRM_MODE_SET_ID &&
 		   query->command_id == KB2_GPU_DRM_MODE_COMMAND_ATOMIC) {
-		struct kobox_linux_drm_atomic_object objects[32];
-		struct kobox_linux_drm_atomic_property properties[192];
+		struct kobox_linux_drm_atomic_object objects[KMS_ATOMIC_OBJECT_CAPACITY];
+		struct kobox_linux_drm_atomic_property properties[KMS_ATOMIC_PROPERTY_CAPACITY];
 		size_t cursor = 0, base = query->capacity[0] *
 			KB2_GPU_DRM_MODE_RECORD_ATOMIC_OBJECT_SIZE;
 

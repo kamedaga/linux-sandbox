@@ -102,6 +102,7 @@ struct kobox_drm_query_api {
 		struct kobox_linux_drm_dumb_buffer *);
 	int (*add_fb)(struct kobox_linux_drm_file *,
 		struct kobox_linux_drm_fb *);
+	int (*close_fb)(struct kobox_linux_drm_file *, uint32_t);
 	int (*remove_fb)(struct kobox_linux_drm_file *, uint32_t);
 	int (*destroy_dumb)(struct kobox_linux_drm_file *, uint32_t);
 	int (*set_property)(struct kobox_linux_drm_file *, uint32_t,

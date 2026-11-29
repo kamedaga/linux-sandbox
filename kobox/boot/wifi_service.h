@@ -28,11 +28,16 @@ static inline int kobox_wifi_status_completed(const char *reply, size_t length)
 {
 	const char completed[] = "wpa_state=COMPLETED";
 	const char prefix[] = "wpa_state=";
+	const char absent[] = "FAIL-NO-IFNAME-MATCH\n";
 	size_t start = 0;
 	int result = -EPROTO;
 
 	if (!reply || memchr(reply, 0, length))
 		return -EPROTO;
+	/* NetworkManager removes the supplicant interface when disabling Wi-Fi.
+	 * Its global control socket stays available for the next interface. */
+	if (length == sizeof(absent) - 1 && !memcmp(reply, absent, length))
+		return 0;
 	/* Match one complete STATUS field, never an SSID substring or duplicate. */
 	while (start < length) {
 		const char *end = memchr(reply + start, '\n', length - start);

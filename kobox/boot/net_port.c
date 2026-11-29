@@ -7,6 +7,7 @@
 #endif
 #if KOBOX_BOOT_WIFI
 #include "wifi_service.h"
+#include "../../net/core/dev.h"
 #include <linux/jiffies.h>
 #include <linux/sched.h>
 #endif
@@ -511,7 +512,13 @@ retry_device:
 		have_dma_snapshot = !kobox_linux_dma_snapshot(&pci->dev,
 							      &dma_before);
 		si_meminfo(&memory_before);
-		result = dev_open(device, NULL);
+#if KOBOX_BOOT_WIFI
+		/* NetworkManager passes the published name to the hosted supplicant. */
+		if (port->wireless)
+			result = dev_change_name(device, "net0");
+		if (!port->wireless || !result)
+#endif
+			result = dev_open(device, NULL);
 		report_open_progress(progress, progress_context,
 				     KOBOX_MODULE_PROGRESS_NET_DRIVER_OPENED, result);
 		if (!result) {

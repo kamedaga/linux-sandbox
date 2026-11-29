@@ -1,4 +1,7 @@
 #include "audio_port.h"
+#if KOBOX_BOOT_POWER
+#include "power_monitor.h"
+#endif
 #ifndef KOBOX_BOOT_AUDIO
 #define KOBOX_BOOT_AUDIO 0
 #endif
@@ -40,6 +43,8 @@
 #define KOBOX_BOOT_INPUT (!KOBOX_BOOT_GPU && !KOBOX_BOOT_NET)
 #endif
 
+#include <linux/backlight.h>
+#include <linux/mount.h>
 #include <linux/errno.h>
 #include <linux/device.h>
 #include <linux/fcntl.h>
@@ -50,10 +55,119 @@
 #include <linux/pci.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
+
+#if KOBOX_BOOT_GPU && IS_BUILTIN(CONFIG_BACKLIGHT_CLASS_DEVICE)
+/* This Linux instance owns one display function. Resolve its registered
+ * class device and let kernfs run the driver's original show/store methods.
+ * Never accept a pathname from the native caller. */
+static ssize_t backlight_attr(unsigned int attribute, bool write,
+				  char *data, size_t bytes, loff_t offset)
+{
+	static const char *const names[] = {
+		"brightness", "actual_brightness", "max_brightness", "type",
+	};
+	struct file_system_type *type;
+	struct backlight_device *bd;
+	struct vfsmount *mnt;
+	struct file *file;
+	char path[128];
+	ssize_t result;
+
+	if (!data || !bytes || bytes > PAGE_SIZE || offset < 0 ||
+	    attribute >= ARRAY_SIZE(names) || (write && (attribute || offset)))
+		return -EINVAL;
+	bd = backlight_device_get_by_type(BACKLIGHT_RAW);
+	if (!bd)
+		return -ENODEV;
+	if (snprintf(path, sizeof(path), "class/backlight/%s/%s", dev_name(&bd->dev),
+		     names[attribute]) >= sizeof(path))
+		return -ENAMETOOLONG;
+	type = get_fs_type("sysfs");
+	if (!type)
+		return -ENODEV;
+	mnt = kern_mount(type);
+	put_filesystem(type);
+	if (IS_ERR(mnt))
+		return PTR_ERR(mnt);
+	file = file_open_root_mnt(mnt, path, write ? O_WRONLY : O_RDONLY, 0);
+	if (IS_ERR(file)) {
+		result = PTR_ERR(file);
+	} else {
+		result = write ? kernel_write(file, data, bytes, &offset) :
+				 kernel_read(file, data, bytes, &offset);
+		fput(file);
+	}
+	kern_unmount(mnt);
+	return result;
+}
+/* Called by the GPU service's Linux task. The only writable attribute is
+ * brightness. Keep range validation and hardware programming in sysfs. */
+int kobox_linux_backlight_level(unsigned int attr, bool write, unsigned int level)
+{
+	char buf[24] = {};
+	ssize_t count;
+	unsigned int value;
+
+	if (attr > 2)
+		return -EINVAL;
+	if (write) {
+		size_t len = scnprintf(buf, sizeof(buf), "%u", level);
+
+		count = backlight_attr(attr, true, buf, len, 0);
+		return count < 0 ? count : count == len ? 0 : -EIO;
+	}
+	count = backlight_attr(attr, false, buf, sizeof(buf) - 1, 0);
+	if (count < 0)
+		return count;
+	if (kstrtouint(buf, 10, &value) || value > INT_MAX)
+		return -ERANGE;
+	return value;
+}
+
+#endif
 #include <linux/string.h>
 #include <linux/task_work.h>
 #include <asm/ptrace.h>
 #include "../../kernel/module/internal.h"
+
+#if KOBOX_BOOT_INPUT && KOBOX_BOOT_POWER
+#include <linux/acpi.h>
+#include <linux/i2c.h>
+
+static int report_i2c_device(struct device *dev, void *unused)
+{
+	struct acpi_device *adev = ACPI_COMPANION(dev);
+
+	kobox_linux_boot_diagnostic("kobox-i2c: %s parent=%s ACPI=%s driver=%s\n",
+		dev_name(dev), dev->parent ? dev_name(dev->parent) : "-",
+		adev ? acpi_dev_name(adev) : "-", dev_driver_string(dev));
+	return 0;
+}
+
+static acpi_status report_hid_resource(struct acpi_resource *r, void *unused)
+{
+	if (r->type == ACPI_RESOURCE_TYPE_SERIAL_BUS &&
+	    r->data.common_serial_bus.type == ACPI_RESOURCE_SERIAL_TYPE_I2C)
+		kobox_linux_boot_diagnostic("kobox-i2c: HID address=%#x speed=%u controller=%s\n",
+			r->data.i2c_serial_bus.slave_address, r->data.i2c_serial_bus.connection_speed,
+			r->data.i2c_serial_bus.resource_source.string_ptr ?: "-");
+	if (r->type == ACPI_RESOURCE_TYPE_EXTENDED_IRQ && r->data.extended_irq.interrupt_count)
+		kobox_linux_boot_diagnostic("kobox-i2c: HID interrupt=%u\n", r->data.extended_irq.interrupts[0]);
+	if (r->type == ACPI_RESOURCE_TYPE_GPIO && r->data.gpio.pin_table_length)
+		kobox_linux_boot_diagnostic("kobox-i2c: HID GPIO=%s pin=%u\n",
+			r->data.gpio.resource_source.string_ptr ?: "-", r->data.gpio.pin_table[0]);
+	return AE_OK;
+}
+
+static acpi_status report_i2c_hid(acpi_handle dev, u32 depth, void *ctx, void **ret)
+{
+	struct acpi_device *adev = acpi_fetch_acpi_dev(dev);
+	acpi_status status = acpi_walk_resources(dev, METHOD_NAME__CRS, report_hid_resource, NULL);
+	kobox_linux_boot_diagnostic("kobox-i2c: HID ACPI device=%s resources=%s\n",
+		adev ? acpi_dev_name(adev) : "-", acpi_format_exception(status));
+	return AE_OK;
+}
+#endif
 
 long __x64_sys_init_module(const struct pt_regs *regs);
 long __x64_sys_delete_module(const struct pt_regs *regs);
@@ -144,6 +258,9 @@ int kobox_linux_modules_run(const struct kobox_linux_module_launch *launch,
 #endif
 	struct kobox_linux_firmware_store *firmware_store = NULL;
 	void *service = NULL;
+#if KOBOX_BOOT_POWER
+	bool observing_power = false;
+#endif
 	size_t index, prior;
 	int result;
 
@@ -241,6 +358,14 @@ int kobox_linux_modules_run(const struct kobox_linux_module_launch *launch,
 			goto finish_device;
 	}
 #endif
+#if KOBOX_BOOT_POWER && KOBOX_BOOT_INPUT
+	/* I2C HID has no usbcore module to trigger input handler registration. */
+	if (launch->capture_input) {
+		result = kobox_linux_input_port_open(&input_port);
+		if (result)
+			goto finish_device;
+	}
+#endif
 	result = register_module_notifier(&session.notifier);
 	if (result)
 		goto finish_device;
@@ -282,10 +407,28 @@ int kobox_linux_modules_run(const struct kobox_linux_module_launch *launch,
 #if KOBOX_BOOT_GPU
 	if (!result && device)
 		result = kobox_linux_device_ready(device, &report->device);
+#if IS_BUILTIN(CONFIG_BACKLIGHT_CLASS_DEVICE)
+	if (!result && device) {
+		/* The PCI driver is bound until this lifecycle ends. Record the
+		 * class device created by its probe before serving clients. */
+		struct backlight_device *bd = backlight_device_get_by_type(BACKLIGHT_RAW);
+		if (bd) {
+			char actual[24] = {};
+			ssize_t n = backlight_attr(1, false, actual, sizeof(actual) - 1, 0);
+			kobox_linux_boot_diagnostic("backlight: %s parent=%s brightness=%d max=%d actual=%s read=%zd\n",
+				dev_name(&bd->dev), dev_name(bd->dev.parent),
+				bd->props.brightness, bd->props.max_brightness, actual, n);
+		}
+	}
+#endif
 #endif
 	if (!result && launch->pci_device_count) {
 		report_progress(launch, KOBOX_MODULE_PROGRESS_PROBE_WAIT, 0, 0);
 		wait_for_device_probe();
+#if KOBOX_BOOT_INPUT && KOBOX_BOOT_POWER
+		i2c_for_each_dev(NULL, report_i2c_device);
+		acpi_get_devices("PNP0C50", report_i2c_hid, NULL, NULL);
+#endif
 		for (index = 0; !result && index < launch->pci_device_count; index++) {
 			struct pci_dev *pci = kobox_linux_device_port_pci(pci_devices[index]);
 			u32 expected = launch->pci_devices[index].expected_class;
@@ -338,6 +481,12 @@ int kobox_linux_modules_run(const struct kobox_linux_module_launch *launch,
 		result = kobox_linux_audio_port_open(&audio_port);
 	if (!result)
 		service = audio_port;
+#endif
+#if KOBOX_BOOT_POWER
+	if (!result) {
+		result = kobox_linux_power_monitor_start();
+		observing_power = !result;
+	}
 #endif
 #if KOBOX_BOOT_FS
 	if (!result && launch->filesystem) {
@@ -407,6 +556,10 @@ int kobox_linux_modules_run(const struct kobox_linux_module_launch *launch,
 #if KOBOX_BOOT_AUDIO
 	if (audio_port)
 		kobox_linux_audio_port_close(audio_port);
+#endif
+#if KOBOX_BOOT_POWER
+	if (observing_power)
+		kobox_linux_power_monitor_stop();
 #endif
 #if KOBOX_BOOT_NET
 #if KOBOX_BOOT_WIFI

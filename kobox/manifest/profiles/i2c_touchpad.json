@@ -1,0 +1,174 @@
+{
+  "format": "kobox-linux-runtime-profile-dev",
+  "name": "i2c-touchpad",
+  "linux_tag": "v6.18.48",
+  "linux_commit": "5bbb9c9f8f808710e2123f2b30f0d61d7d698f52",
+  "kernel_release": "6.18.48+",
+  "config_sha256": "e342f81873c205077ed21732da33be29f57aca7871a808c52808bcef8c8b6f08",
+  "toolchain": {
+    "compiler": "clang",
+    "compiler_version": "18.1.8",
+    "linker": "lld",
+    "linker_version": "18.1.8"
+  },
+  "kernel_runtime": {
+    "name": "linux-runtime",
+    "artifact": "vmlinux",
+    "root_symbol": "start_kernel",
+    "root_source": "init/main.o",
+    "linker_script": "arch/x86/kernel/vmlinux.lds.S",
+    "driver_closure": "modules-only",
+    "process_lifecycle": "one-boot",
+    "shutdown": "quiesce-modules-then-exit",
+    "upper_api_overrides": [],
+    "required_sections": [
+      ".text",
+      ".rodata",
+      ".data",
+      ".init.text",
+      ".init.data",
+      ".data..percpu",
+      ".bss"
+    ],
+    "required_boundaries": [
+      [
+        "__init_begin",
+        "__init_end"
+      ],
+      [
+        "__initcall_start",
+        "__initcall_end"
+      ],
+      [
+        "__per_cpu_start",
+        "__per_cpu_end"
+      ],
+      [
+        "__sched_class_highest",
+        "__sched_class_lowest"
+      ],
+      [
+        "__start___param",
+        "__stop___param"
+      ],
+      [
+        "__setup_start",
+        "__setup_end"
+      ]
+    ],
+    "required_initcall_order": [
+      "__initcall_start",
+      "__initcall0_start",
+      "__initcall1_start",
+      "__initcall2_start",
+      "__initcall3_start",
+      "__initcall4_start",
+      "__initcall5_start",
+      "__initcallrootfs_start",
+      "__initcall6_start",
+      "__initcall7_start",
+      "__initcall_end"
+    ],
+    "required_scheduler_classes": [
+      "stop_sched_class",
+      "dl_sched_class",
+      "rt_sched_class",
+      "fair_sched_class",
+      "idle_sched_class"
+    ]
+  },
+  "roots": [
+    "drivers/acpi/ac.ko",
+    "drivers/acpi/battery.ko",
+    "drivers/pinctrl/intel/pinctrl-tigerlake.ko",
+    "drivers/mfd/intel-lpss-pci.ko",
+    "drivers/i2c/busses/i2c-designware-platform.ko",
+    "drivers/hid/i2c-hid/i2c-hid-acpi.ko",
+    "drivers/hid/hid-multitouch.ko",
+    "drivers/input/evdev.ko",
+    "drivers/acpi/video.ko"
+  ],
+  "explicit_dependencies": [],
+  "resource_slots": [
+    {
+      "slot_id": 1,
+      "name": "acpi-power-controller",
+      "schema": "kobox2.acpi-power-controller",
+      "resource_type": "device",
+      "required_rights": 7,
+      "minimum_count": 1,
+      "maximum_count": 1,
+      "reset_required": false,
+      "consumers": [
+        "linux-runtime"
+      ]
+    },
+    {
+      "slot_id": 2,
+      "name": "pci-function",
+      "schema": "kobox2.pci-function",
+      "resource_type": "device",
+      "required_rights": 7,
+      "minimum_count": 1,
+      "maximum_count": 1,
+      "reset_required": true,
+      "consumers": [
+        "linux-runtime"
+      ]
+    },
+    {
+      "slot_id": 3,
+      "name": "irq-endpoint",
+      "schema": "kobox2.irq-endpoint",
+      "resource_type": "notification",
+      "required_rights": 1,
+      "minimum_count": 1,
+      "maximum_count": 2048,
+      "reset_required": false,
+      "consumers": [
+        "linux-runtime"
+      ]
+    }
+  ],
+  "required_config": {
+    "CONFIG_64BIT": "y",
+    "CONFIG_KOBOX_HOSTED": "y",
+    "CONFIG_MODULES": "y",
+    "CONFIG_MODULE_UNLOAD": "y",
+    "CONFIG_PRINTK": "y",
+    "CONFIG_SYSFS": "y",
+    "CONFIG_PCI": "y",
+    "CONFIG_PCI_MSI": "y",
+    "CONFIG_VMAP_STACK": "n",
+    "CONFIG_X86_KERNEL_IBT": "n",
+    "CONFIG_X86_INTEL_MEMORY_PROTECTION_KEYS": "n",
+    "CONFIG_X86_VSYSCALL_EMULATION": "n",
+    "CONFIG_ISA_DMA_API": "n",
+    "CONFIG_PM": "y",
+    "CONFIG_ACPI": "y",
+    "CONFIG_ACPI_EC": "y",
+    "CONFIG_POWER_SUPPLY": "y",
+    "CONFIG_ACPI_AC": "m",
+    "CONFIG_ACPI_BATTERY": "m",
+    "CONFIG_X86_INTEL_LPSS": "y",
+    "CONFIG_MFD_INTEL_LPSS_PCI": "m",
+    "CONFIG_I2C": "y",
+    "CONFIG_I2C_DESIGNWARE_CORE": "m",
+    "CONFIG_I2C_DESIGNWARE_PLATFORM": "m",
+    "CONFIG_PINCTRL": "y",
+    "CONFIG_GPIOLIB": "y",
+    "CONFIG_PINCTRL_TIGERLAKE": "m",
+    "CONFIG_INPUT": "y",
+    "CONFIG_INPUT_EVDEV": "m",
+    "CONFIG_HID": "m",
+    "CONFIG_HID_SUPPORT": "y",
+    "CONFIG_HID_MULTITOUCH": "m",
+    "CONFIG_I2C_HID_ACPI": "m",
+    "CONFIG_DMADEVICES": "y",
+    "CONFIG_INTEL_IDMA64": "m",
+    "CONFIG_ACPI_VIDEO": "m",
+    "CONFIG_ACPI_WMI": "m",
+    "CONFIG_BACKLIGHT_CLASS_DEVICE": "y",
+    "CONFIG_X86_PLATFORM_DEVICES": "y"
+  }
+}

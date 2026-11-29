@@ -5,6 +5,19 @@
 
 #define KOBOX_WIFI_CONTROL_NAME "pacha-wifi"
 #define KOBOX_WIFI_CONTROL_ARGUMENT "@abstract:" KOBOX_WIFI_CONTROL_NAME
+/* Host query for the nl80211 family registered in the driver namespace. */
+#define KOBOX_WIFI_NL80211_FAMILY "NL80211_FAMILY"
+#define KOBOX_WIFI_WIPHY_START "NL80211_WIPHY_START"
+#define KOBOX_WIFI_INTERFACE_START "NL80211_GET_INTERFACE"
+#define KOBOX_WIFI_WIPHY_NEXT "NL80211_WIPHY_NEXT"
+#define KOBOX_WIFI_WIPHY_CLOSE "NL80211_WIPHY_CLOSE"
+#define KOBOX_WIFI_BUS_NAME "kobox-wifi-bus"
+#define KOBOX_WIFI_BUS_ENV "DBUS_SYSTEM_BUS_ADDRESS=unix:abstract=" KOBOX_WIFI_BUS_NAME
+/* Binary request: prefix plus bytes from the system bus. Reply: uint32_t
+ * consumed followed by bytes from the supplicant. Both ends are local. */
+#define KOBOX_WIFI_BUS_EXCHANGE "\0BUS"
+#define KOBOX_WIFI_BUS_MANAGED "\0OWN"
+#define KOBOX_WIFI_BUS_RESET "\0RST"
 #define KOBOX_WIFI_CONTROL_BYTES 8192U
 
 enum kobox_wifi_event {

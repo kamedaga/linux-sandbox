@@ -211,6 +211,11 @@ int kobox_linux_device_ready(struct kobox_linux_device_session *session,
 		return result;
 	if (!candidate.primary_major || !candidate.render_major)
 		return -ENODEV;
+#if KOBOX_BOOT_I915
+	result = kobox_linux_i915_publish_outputs(pci);
+	if (result)
+		return result;
+#endif
 	candidate.bound = 1;
 	kobox_linux_boot_diagnostic("kobox-drm: render open begin dev=%u:%u\n",
 				    candidate.render_major, candidate.render_minor);

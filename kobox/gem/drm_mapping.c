@@ -25,6 +25,12 @@
 #include <drm/ttm/ttm_tt.h>
 #include <drm/ttm/ttm_resource.h>
 #endif
+#if IS_ENABLED(CONFIG_DRM_AMDGPU)
+/* Use the driver's actual BO layout, not a copied private structure. */
+#include "../../drivers/gpu/drm/amd/amdgpu/amdgpu_object.h"
+#undef pr_fmt
+#define pr_fmt(fmt) fmt
+#endif
 
 struct kobox_drm_mapping {
 	struct drm_gem_object *object;
@@ -91,36 +97,28 @@ static bool vram_pages_in_one_pci_bar(struct drm_gem_object *object,
 				     size_t page_count)
 {
 	struct pci_dev *pci;
-	unsigned int bar;
+	u64 base, length, first;
+	size_t index;
 
-	if (!object->dev || !object->dev->dev ||
-	    !dev_is_pci(object->dev->dev) ||
+	if (!object->dev || !object->dev->dev || !ttm->resource ||
+	    !dev_is_pci(object->dev->dev) || !page_count ||
 	    !ttm->bdev->funcs->io_mem_pfn)
 		return false;
 	pci = to_pci_dev(object->dev->dev);
-	for (bar = 0; bar < PCI_STD_NUM_BARS; bar++) {
-		resource_size_t start = pci_resource_start(pci, bar);
-		resource_size_t length = pci_resource_len(pci, bar);
-		size_t index;
-
-		if (!(pci_resource_flags(pci, bar) & IORESOURCE_MEM) ||
-		    !length || length < PAGE_SIZE)
-			continue;
-		for (index = 0; index < page_count; index++) {
-			u64 pfn = ttm->bdev->funcs->io_mem_pfn(ttm, index);
-			u64 physical;
-
-			if (pfn > U64_MAX >> PAGE_SHIFT)
-				break;
-			physical = pfn << PAGE_SHIFT;
-			if (physical < start ||
-			    physical - start > length - PAGE_SIZE)
-				break;
-		}
-		if (index == page_count)
-			return true;
-	}
-	return false;
+	base = pci_resource_start(pci, 0) >> PAGE_SHIFT;
+	length = pci_resource_len(pci, 0) >> PAGE_SHIFT;
+	if (!(pci_resource_flags(pci, 0) & IORESOURCE_MEM) ||
+	    page_count > length || ttm->resource->start > length - page_count ||
+	    base > U64_MAX - ttm->resource->start)
+		return false;
+	first = base + ttm->resource->start;
+	/* A placement flag is not a proof: the display uses resource->start,
+	 * while CPU/GPU page walkers follow the actual VRAM buddy blocks. */
+	for (index = 0; index < page_count; index++)
+		if (first > U64_MAX - index ||
+		    ttm->bdev->funcs->io_mem_pfn(ttm, index) != first + index)
+			return false;
+	return true;
 }
 
 static int map_amdgpu_pages(struct drm_gem_object *object,
@@ -136,6 +134,10 @@ static int map_amdgpu_pages(struct drm_gem_object *object,
 	size_t page_count, index;
 	u32 backing = KOBOX_DRM_BACKING_RAM, cache = KOBOX_DRM_CACHE_WB;
 	int error;
+#if IS_ENABLED(CONFIG_DRM_AMDGPU)
+	struct amdgpu_bo *abo = gem_to_amdgpu_bo(object);
+	bool added_contiguous = false;
+#endif
 
 	(void)mapping_rights;
 	if (!object->size || object->size & (PAGE_SIZE - 1))
@@ -152,29 +154,61 @@ static int map_amdgpu_pages(struct drm_gem_object *object,
 	if (error)
 		goto free_mapping;
 	if (ttm->resource && ttm->resource->mem_type == TTM_PL_VRAM &&
-	    !vram_pages_in_one_pci_bar(object, ttm, page_count)) {
-		struct ttm_place place = { .mem_type = TTM_PL_TT };
+	    (!(ttm->resource->placement & TTM_PL_FLAG_CONTIGUOUS) ||
+	     !vram_pages_in_one_pci_bar(object, ttm, page_count))) {
+		struct pci_dev *pci;
+		u64 visible_pages;
+		struct ttm_place place = { .mem_type = TTM_PL_VRAM,
+			.flags = TTM_PL_FLAG_CONTIGUOUS };
 		struct ttm_placement placement = {
 			.num_placement = 1,
 			.placement = &place,
 		};
 
-		/* The normal AMDGPU CPU-fault path migrates non-visible VRAM before
-		 * mapping it. This capability-backed path has no Linux VMA fault, so
-		 * make the same placement decision before pinning. Never publish a
-		 * physical PFN outside the delegated PCI BAR as an MMIO view. */
+		/* A native physical view must pin its pages, unlike a faultable Linux
+		 * VMA. Moving VRAM to GTT here would prevent a later display pin from
+		 * selecting VRAM; pinning fragmented VRAM would also prevent the
+		 * display's contiguous placement. Establish both constraints under
+		 * the reservation, before any native lease can expose these pages.
+		 * AMDGPU's BAR0 is the CPU-visible VRAM aperture. The per-page BAR
+		 * proof below remains authoritative after the driver relocates it. */
+		if (!object->dev || !object->dev->dev ||
+		    !dev_is_pci(object->dev->dev)) {
+			error = -ENODEV;
+			goto unreserve;
+		}
+		pci = to_pci_dev(object->dev->dev);
+		visible_pages = pci_resource_len(pci, 0) >> PAGE_SHIFT;
+		if (!(pci_resource_flags(pci, 0) & IORESOURCE_MEM) ||
+		    !visible_pages || page_count > visible_pages) {
+			error = -ENOSPC;
+			goto unreserve;
+		}
+		place.lpfn = min_t(u64, visible_pages, U32_MAX);
 		if (ttm->pin_count) {
 			error = -EBUSY;
 			goto unreserve;
 		}
+#if IS_ENABLED(CONFIG_DRM_AMDGPU)
+		/* AMDGPU's VRAM manager selects its buddy allocation mode from
+		 * the BO flag, not TTM's placement flag. Setting only the latter
+		 * can label fragmented pages contiguous and corrupt scanout. */
+		added_contiguous = !(abo->flags & AMDGPU_GEM_CREATE_VRAM_CONTIGUOUS);
+		abo->flags |= AMDGPU_GEM_CREATE_VRAM_CONTIGUOUS;
+#else
+		error = -EOPNOTSUPP;
+		goto unreserve;
+#endif
 		error = ttm_bo_validate(ttm, &placement, &context);
 		if (error)
 			goto unreserve;
-		if (!ttm->resource || ttm->resource->mem_type != TTM_PL_TT) {
+		if (!ttm->resource || ttm->resource->mem_type != TTM_PL_VRAM ||
+		    !(ttm->resource->placement & TTM_PL_FLAG_CONTIGUOUS) ||
+		    !vram_pages_in_one_pci_bar(object, ttm, page_count)) {
 			error = -EUCLEAN;
 			goto unreserve;
 		}
-		pr_info("kobox-drm: CPU map relocated non-visible VRAM to GTT bytes=%zu\n",
+		pr_info("kobox-drm: CPU map placed in contiguous visible VRAM bytes=%zu\n",
 			object->size);
 	}
 	/* A GPU move may complete asynchronously. Do not expose the CPU pages
@@ -263,6 +297,10 @@ ready:
 unpin:
 	ttm_bo_unpin(ttm);
 unreserve:
+#if IS_ENABLED(CONFIG_DRM_AMDGPU)
+	if (added_contiguous)
+		abo->flags &= ~AMDGPU_GEM_CREATE_VRAM_CONTIGUOUS;
+#endif
 	pr_warn("kobox-drm: CPU mapping refused status=%d bytes=%zu mem_type=%u cache=%u device=%u\n",
 		error, object->size, ttm->resource ? ttm->resource->mem_type : ~0U,
 		ttm->resource && ttm->resource->mem_type == TTM_PL_VRAM ?

@@ -57,6 +57,29 @@ static size_t find_page(struct kobox_cache_lease *lease, unsigned long pfn)
     }
     return lo;
 }
+static bool leases_share_page(struct kobox_cache_lease *a,
+                             struct kobox_cache_lease *b)
+{
+    unsigned long last;
+
+    /* Each lease's PFNs are sorted. Probe only the smaller lease's pages
+     * inside the other lease's range, without treating holes as overlaps. */
+    if (a->count > b->count) {
+        struct kobox_cache_lease *smaller = b;
+
+        b = a;
+        a = smaller;
+    }
+    last = b->pages[b->count - 1].pfn;
+    for (size_t i = find_page(a, b->pages[0].pfn);
+         i < a->count && a->pages[i].pfn <= last; ++i) {
+        const unsigned long pfn = a->pages[i].pfn;
+        const size_t index = find_page(b, pfn);
+        if (index < b->count && b->pages[index].pfn == pfn)
+            return true;
+    }
+    return false;
+}
 unsigned long kobox_cache_lease_boundary(unsigned long pfn, unsigned long end)
 {
     struct kobox_cache_lease *lease;
@@ -252,15 +275,14 @@ static int create_lease(struct page *const *pages, size_t count,
     }
     if (error) goto unlock_fail;
     sort(lease->pages, count, sizeof(*lease->pages), cache_page_compare, NULL);
-    for (i = 0; i < count; ++i) {
-        if (i && lease->pages[i].pfn == lease->pages[i - 1].pfn) {
+    for (i = 1; i < count; ++i) {
+        if (lease->pages[i].pfn == lease->pages[i - 1].pfn) {
             error = -EINVAL; goto unlock_fail;
         }
-        for (other = cache_leases; other; other = other->next) {
-            size_t n = find_page(other, lease->pages[i].pfn);
-            if (n < other->count && other->pages[n].pfn == lease->pages[i].pfn) {
-                error = -EBUSY; goto unlock_fail;
-            }
+    }
+    for (other = cache_leases; other; other = other->next) {
+        if (leases_share_page(lease, other)) {
+            error = -EBUSY; goto unlock_fail;
         }
     }
     error = ops->get(owner);
@@ -335,8 +357,11 @@ int kobox_cache_lease_acquire(struct kobox_cache_lease *lease, unsigned int cach
             if (error) { lease->status.cpa_error = error; goto rollback; }
             page->reserved = true;
         }
-        error = native_policy(lease, KOBOX_LINUX_MEMORY_CACHE_UC_MINUS);
-        if (!error) error = native_policy(lease, KOBOX_LINUX_MEMORY_CACHE_WC);
+        /* Host set_cache withdraws every live alias and completes its
+         * machine-wide cache drain before publishing WC. The guest CPA
+         * UC-minus step belongs to its shadow PTE update in mirror_policy;
+         * those shadow entries cannot become a live native alias. */
+        error = native_policy(lease, KOBOX_LINUX_MEMORY_CACHE_WC);
         if (error) { lease->status.native_error = error; goto rollback; }
     }
     error = mirror_policy(lease, cache);

@@ -3,6 +3,7 @@
 #define KOBOX_LINUX_BOOT_HOST_H
 
 #include "../task/host.h"
+#include "../memory/mmio.h"
 #include "exception.h"
 #include "resource_port.h"
 
@@ -25,6 +26,21 @@ struct kobox_linux_boot_layout {
 			     unsigned int protection);
 	void *image;
 	const struct kobox_linux_resource_port *resources;
+	const void *acpi_snapshot;
+	size_t acpi_snapshot_size;
+	/* Authority is checked on every transaction by the native controller. */
+	int (*acpi_read)(unsigned int space, uint64_t address, unsigned int width,
+			 uint64_t *value);
+	int (*acpi_write)(unsigned int space, uint64_t address, unsigned int width,
+			  uint64_t value);
+	/* The native route owns the physical SCI. Mask before notification,
+	 * and re-arm only after the Linux IRQ thread has serviced the GPEs. */
+	int (*acpi_sci_mask)(int masked);
+	const struct kobox_mmio_host *gpio_windows;
+	size_t gpio_window_count;
+	unsigned int (*platform_irq_pending)(void);
+	unsigned int gpio_gsi;
+	int (*gpio_irq_mask)(int masked);
 	const char *command_line;
 	void (*console_write)(void *context, const char *text, size_t length);
 	void *console_context;

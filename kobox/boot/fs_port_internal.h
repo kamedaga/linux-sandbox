@@ -24,6 +24,7 @@ struct kobox_linux_fs_port {
 	bool nowait;
 };
 
+bool kobox_linux_fs_private_memfd(struct kobox_linux_fs_port *, const struct cred *);
 int kobox_linux_fs_port_snapshot(struct kobox_linux_fs_port *port,
 	u64 first, u64 second, struct kobox_linux_fs_port *view);
 void kobox_linux_fs_port_release(struct kobox_linux_fs_port *view);

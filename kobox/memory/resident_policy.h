@@ -7,15 +7,18 @@
 /* Size of the contiguous early resident pool. All metadata allocations stay
  * below its boundary; arena PFNs above it are reserved. Zero means invalid. */
 static inline uint64_t kobox_resident_initial_bytes(uint64_t arena,
-    uint64_t image_end, uint64_t metadata)
+    uint64_t image_base, uint64_t image_size, uint64_t metadata)
 {
     const uint64_t alignment = 2ULL << 20;
-    uint64_t bytes;
-    if (!arena || (arena & 4095) || image_end > arena ||
-        metadata > (~(uint64_t)0) - (128ULL << 20) ||
-        image_end > (~(uint64_t)0) - (64ULL << 20)) return 0;
-    bytes = (128ULL << 20) + metadata;
-    if (bytes < image_end + (64ULL << 20)) bytes = image_end + (64ULL << 20);
+    /* memblock can use the low PFNs below the kernel image for bootstrap
+     * allocations. Preserve room above the image for a contiguous vmemmap. */
+    const uint64_t bootstrap = 16ULL << 20;
+    if (!arena || (arena & 4095) || image_base > arena ||
+        image_size > arena - image_base) return 0;
+    uint64_t prefix = image_base > bootstrap ? image_base : bootstrap;
+    if (image_size > (~(uint64_t)0) - prefix ||
+        metadata > (~(uint64_t)0) - prefix - image_size) return 0;
+    uint64_t bytes = prefix + image_size + metadata;
     if (bytes >= arena) return arena;
     if (bytes > (~(uint64_t)0) - (alignment - 1)) return 0;
     bytes = (bytes + alignment - 1) & ~(alignment - 1);

@@ -8,22 +8,23 @@
  * entering the Linux OOM killer can otherwise terminate the entire core.
  * These are admission reserves, not preallocated or permanently pinned RAM.
  */
-static inline int kobox_drm_memory_admit(unsigned long long free_bytes,
-				 unsigned long long requested_bytes,
-				 int render_client)
+static inline unsigned long long kobox_drm_memory_required(unsigned long long requested_bytes,
+                                                           int render_client)
 {
-	const unsigned long long reserve = (render_client ? 32ull : 16ull) << 20;
-	unsigned long long pages;
+	const unsigned long long overhead = ((render_client ? 32ull : 16ull) << 20) + 65536;
+	/* Partial pages need full backing. A zero-sized virtio resource needs one. */
+	unsigned long long pages = requested_bytes ? (requested_bytes - 1) / 4096 + 1 : 1;
+	if (pages > (~0ull - overhead) / (4096 + 64))
+		return 0;
+	return overhead + pages * (4096 + 64);
+}
 
-	/* VIRTGPU_RESOURCE_CREATE with size zero still allocates one page. */
-	if (requested_bytes > ~0ull - 4095)
-		return 0;
-	pages = requested_bytes ? (requested_bytes + 4095) / 4096 : 1;
-	if (free_bytes < reserve || pages > (free_bytes - reserve) / 4096)
-		return 0;
-	free_bytes -= reserve + pages * 4096;
-	/* Page arrays, SG entries and per-object/fence metadata need room too. */
-	return free_bytes >= 65536 && pages <= (free_bytes - 65536) / 64;
+static inline int kobox_drm_memory_admit(unsigned long long free_bytes,
+                                         unsigned long long requested_bytes,
+                                         int render_client)
+{
+	unsigned long long required = kobox_drm_memory_required(requested_bytes, render_client);
+	return required && free_bytes >= required;
 }
 
 #endif

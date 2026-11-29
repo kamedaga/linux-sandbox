@@ -188,6 +188,68 @@ static int gate_collect_dirty(void *context, u64 id, u64 *bitmap, size_t words)
 	return 0;
 }
 
+/* Repeated aliases retain distinct metadata but share physical charges.
+ * A different file must still fail admission when its unique pages exceed
+ * the same budget, and that failure must leave the aliases usable. */
+static int gate_alias_budget(void)
+{
+    const u64 length = 384 * 1024;
+    u64 next = 0, id, size;
+    struct kobox_linux_fs_shared_ops ops = {
+        .context = &next, .budget_bytes = 1 << 20,
+        .create = gate_create, .refresh = gate_refresh,
+        .collect_dirty = gate_collect_dirty, .retire = gate_retire,
+    };
+    struct kobox_linux_fs_shared_guard guard;
+    struct kobox_linux_fs_shared *shared;
+    struct file *file, *other;
+    int error;
+
+    file = shmem_file_setup("alias-budget", length, VM_NORESERVE);
+    if (IS_ERR(file))
+        return PTR_ERR(file);
+    other = shmem_file_setup("unique-budget", 768 * 1024, VM_NORESERVE);
+    if (IS_ERR(other)) {
+        error = PTR_ERR(other);
+        goto out_file;
+    }
+    shared = kobox_linux_fs_shared_create();
+    if (IS_ERR(shared)) {
+        error = PTR_ERR(shared);
+        goto out_other;
+    }
+    error = kobox_linux_fs_shared_bind(shared, &ops);
+    if (error)
+        goto out_shared;
+    error = kobox_linux_fs_shared_enter(shared, false, true, &guard);
+    if (error)
+        goto out_shared;
+    for (unsigned i = 0; i < 4; i++) {
+        error = kobox_linux_fs_shared_export(shared, file, 1, i + 1,
+            0, length, 0, 1, &id, &size);
+        if (error)
+            goto out_locked;
+    }
+    error = kobox_linux_fs_shared_export(shared, other, 1, 5,
+        0, 768 * 1024, 0, 1, &id, &size);
+    if (error == -ENOMEM)
+        error = kobox_linux_fs_shared_export(shared, file, 1, 6,
+            0, length, 0, 1, &id, &size);
+    else
+        error = -EINVAL;
+out_locked:
+    kobox_linux_fs_shared_leave(shared, false, &guard);
+out_shared:
+    kobox_linux_fs_shared_destroy(shared);
+out_other:
+    fput(other);
+out_file:
+    fput(file);
+    if (!error)
+        pr_info("FS_SHARED_BUDGET duplicate_aliases=PASS unique_limit=PASS rollback=PASS\n");
+    return error;
+}
+
 static int gate_stale_accounting(bool seal)
 {
  struct kobox_linux_fs_shared *shared;
@@ -240,6 +302,8 @@ int kobox_linux_fs_shared_verify(void)
 	long result;
 	int error;
 
+	error = gate_alias_budget();
+	if (error) return error;
 	error=gate_stale_accounting(true);if(error)return error;
 	error=gate_stale_accounting(false);if(error)return error;
 	file = shmem_file_setup("native-ro-pin-gate", PAGE_SIZE, VM_NORESERVE);
@@ -263,6 +327,14 @@ int kobox_linux_fs_shared_verify(void)
 	error = kobox_linux_fs_shared_enter(shared, false, true, &guard);
 	if (error)
 		goto out_shared;
+	/* Oversized metadata must be rejected even when most slots are holes.
+	 * Ordinary EOF holes consume no physical-page budget. */
+	error = kobox_linux_fs_shared_export(shared, file, 1, 1, 0,
+		ops.budget_bytes * PAGE_SIZE / sizeof(u64), 0, 1, &id, &size);
+	if (error != -ENOMEM) {
+		error = -EINVAL;
+		goto out_locked;
+	}
 	error = kobox_linux_fs_shared_export(shared, file, 1, 1, 0,
 		2 * PAGE_SIZE, 0, 1, &id, &size);
 	if (!error)

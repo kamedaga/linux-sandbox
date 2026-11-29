@@ -23,7 +23,9 @@ struct kobox_linux_input_device_info {
 	uint64_t rel_bits, abs_bits, msc_bits;
 	uint64_t led_bits, snd_bits, sw_bits;
 	uint64_t led_state, snd_state, sw_state;
-	int32_t abs_value[64];
+	struct {
+		int32_t value, minimum, maximum, fuzz, flat, resolution;
+	} abs[64];
 };
 
 struct kobox_linux_input_record {

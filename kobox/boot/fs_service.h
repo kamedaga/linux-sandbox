@@ -16,6 +16,8 @@ int kobox_linux_fs_service_shared_bind(struct kobox_linux_fs_service *,
 	const struct kobox_linux_fs_shared_ops *);
 /* May fail while a native alias is pinned. Failure retains the service and
  * mount; callers must not proceed to destroy/unmount or release Linux RAM. */
+int kobox_linux_fs_service_shared_fault(struct kobox_linux_fs_service *,
+	uint64_t id, uint64_t generation, uint64_t request, uint64_t offset);
 int kobox_linux_fs_service_shared_close(struct kobox_linux_fs_service *);
 
 #ifdef __KERNEL__

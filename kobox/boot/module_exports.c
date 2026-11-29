@@ -10,6 +10,24 @@
 #include "../mm/port.h"
 #if !defined(KOBOX_BOOT_GPU) || KOBOX_BOOT_GPU
 #include "drm_file.h"
+#if KOBOX_BOOT_I915
+#include "../memory/reporting.h"
+EXPORT_SYMBOL_GPL(kobox_linux_resident_capacity);
+#endif
+#include "../arch/x86_64/host_call.h"
+
+static void (*host_hotplug)(void);
+void kobox_linux_set_hotplug(void (*notify)(void))
+{
+    WRITE_ONCE(host_hotplug, notify);
+}
+void kobox_linux_drm_hotplug(void)
+{
+    void (*notify)(void) = READ_ONCE(host_hotplug);
+    if (notify)
+        kobox_host_call((notify(), 0));
+}
+EXPORT_SYMBOL_GPL(kobox_linux_drm_hotplug);
 #endif
 #include "resource_port.h"
 

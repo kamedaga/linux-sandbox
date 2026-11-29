@@ -11,6 +11,7 @@ static int __init cache_flush_probe(void)
 	struct scatterlist sg[2];
 	struct sg_table table = {.sgl = sg, .nents = 2, .orig_nents = 2};
 	unsigned int eax, ebx, ecx, edx, line;
+	bool flushopt = false;
 	unsigned char *bytes;
 	int result = 0;
 
@@ -20,6 +21,12 @@ static int __init cache_flush_probe(void)
 	    !boot_cpu_has(X86_FEATURE_CLFLUSH) ||
 	    !line || line > PAGE_SIZE || (line & (line - 1)) ||
 	    boot_cpu_data.x86_clflush_size != line)
+		return -EOPNOTSUPP;
+	if (cpuid_eax(0) >= 7) {
+		cpuid_count(7, 0, &eax, &ebx, &ecx, &edx);
+		flushopt = !!(ebx & BIT(X86_FEATURE_CLFLUSHOPT % 32));
+	}
+	if (!!boot_cpu_has(X86_FEATURE_CLFLUSHOPT) != flushopt)
 		return -EOPNOTSUPP;
 	first = alloc_pages(GFP_KERNEL | __GFP_ZERO, 1);
 	if (!first)

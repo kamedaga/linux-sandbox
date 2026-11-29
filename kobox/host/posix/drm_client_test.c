@@ -147,11 +147,24 @@ static int kms_events(int fd)
 	CHECK(event.base.type == DRM_EVENT_FLIP_COMPLETE &&
 	      event.base.length == sizeof(event) && event.user_data == flip.user_data);
 	PASS(empty_events(fd));
+	struct drm_mode_closefb closefb = {.fb_id = fb.fb_id, .pad = 1};
+	CHECK(ioctl_call(fd, DRM_IOCTL_MODE_CLOSEFB, &closefb) == -EINVAL);
+	closefb.pad = 0;
+	long other = call(SYS_openat, AT_FDCWD, (uintptr_t)"/card0",
+			  O_RDWR | O_NONBLOCK, 0, 0, 0);
+	CHECK(other >= 0);
+	CHECK(ioctl_call(other, DRM_IOCTL_MODE_CLOSEFB, &closefb) == -ENOENT);
+	SUCCESS(call(SYS_close, other, 0, 0, 0, 0, 0));
+	SUCCESS(ioctl_call(fd, DRM_IOCTL_MODE_CLOSEFB, &closefb));
+	CHECK(ioctl_call(fd, DRM_IOCTL_MODE_CLOSEFB, &closefb) == -ENOENT);
+	struct drm_mode_crtc active = {.crtc_id = crtc.crtc_id};
+	SUCCESS(ioctl_call(fd, DRM_IOCTL_MODE_GETCRTC, &active));
+	CHECK(active.mode_valid && active.fb_id == fb.fb_id);
 	crtc.fb_id = 0;
 	crtc.mode_valid = 0;
 	crtc.count_connectors = 0;
 	SUCCESS(ioctl_call(fd, DRM_IOCTL_MODE_SETCRTC, &crtc));
-	SUCCESS(ioctl_call(fd, DRM_IOCTL_MODE_RMFB, &fb.fb_id));
+	CHECK(ioctl_call(fd, DRM_IOCTL_MODE_RMFB, &fb.fb_id) == -ENOENT);
 	CHECK(pixels[0] == 0x0013579b);
 	SUCCESS(call(SYS_munmap, (uintptr_t)pixels, create.size, 0, 0, 0, 0));
 	destroy.handle = create.handle;

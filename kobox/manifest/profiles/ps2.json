@@ -4,7 +4,7 @@
   "linux_tag": "v6.18.48",
   "linux_commit": "5bbb9c9f8f808710e2123f2b30f0d61d7d698f52",
   "kernel_release": "6.18.48+",
-  "config_sha256": "df18b21dbd53a5c4edf0ef0293ebe10a7ee71120914fb619dad2950034195bc4",
+  "config_sha256": "06229ab3a635ed09b8fc590ebc0c2be02855669f00e645ec0a0a88b50accecda",
   "toolchain": {
     "compiler": "clang", "compiler_version": "18.1.8",
     "linker": "lld", "linker_version": "18.1.8"
@@ -47,6 +47,7 @@
     }
   ],
   "required_config": {
+    "CONFIG_NO_HZ_IDLE": "y",
     "CONFIG_64BIT": "y", "CONFIG_KOBOX_HOSTED": "y", "CONFIG_INPUT": "y",
     "CONFIG_INPUT_EVDEV": "m", "CONFIG_INPUT_KEYBOARD": "y",
     "CONFIG_KEYBOARD_ATKBD": "m", "CONFIG_SERIO": "m",

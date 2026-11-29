@@ -1,16 +1,31 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "pci_host.h"
+#include "diagnostic.h"
 #include "../arch/x86_64/host_call.h"
 
 #include <linux/ioport.h>
+#include <linux/mm.h>
 #include <linux/overflow.h>
 #include <linux/pci.h>
 #include <linux/spinlock.h>
+#include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 #include <asm/pci.h>
 
+#if KOBOX_BOOT_I915
+/* One i915 function per sandbox. Keep native calls on the host stack. */
+static int (*opregion_exchange)(void *image, int publish);
+void kobox_linux_i915_set_opregion(int (*exchange)(void *, int))
+{
+	opregion_exchange = exchange;
+}
+#endif
+
 struct hosted_pci {
+#if KOBOX_BOOT_I915
+	void *opregion;
+#endif
 	struct pci_sysdata sysdata;
 	struct kobox_linux_pci_host host;
 	struct resource memory[KOBOX_PCI_MEMORY_WINDOWS];
@@ -18,7 +33,21 @@ struct hosted_pci {
 	raw_spinlock_t config_lock;
 	struct kobox_mmio_region *mmio[KOBOX_PCI_MEMORY_WINDOWS];
 	unsigned int mmio_count;
+	struct pci_bus *firmware_bus;
+	struct pci_ops *previous_ops;
+	struct pci_dev *granted_device;
 };
+
+/* The combined ACPI runtime owns one granted PCI function. Its root
+ * already has x86/ACPI sysdata, which must stay intact for companion lookup. */
+static struct hosted_pci *firmware_port;
+
+static struct hosted_pci *config_port(struct pci_bus *bus)
+{
+	if (firmware_port && firmware_port->firmware_bus == bus)
+		return firmware_port;
+	return container_of(bus->sysdata, struct hosted_pci, sysdata);
+}
 
 static bool config_valid(int offset, int size)
 {
@@ -29,7 +58,7 @@ static bool config_valid(int offset, int size)
 static int config_read(struct pci_bus *bus, unsigned int devfn,
 		       int offset, int size, u32 *value)
 {
-	struct hosted_pci *pci = container_of(bus->sysdata, struct hosted_pci, sysdata);
+	struct hosted_pci *pci = config_port(bus);
 	unsigned long flags;
 	int result;
 
@@ -62,6 +91,13 @@ static int config_read(struct pci_bus *bus, unsigned int devfn,
 		}
 		return PCIBIOS_DEVICE_NOT_FOUND;
 	}
+#if KOBOX_BOOT_I915
+	if (offset >= 0xfc && offset < 0x100 && opregion_exchange) {
+		u32 asls = pci->opregion ? virt_to_phys(pci->opregion) : 0;
+		*value = (asls >> (8 * (offset - 0xfc))) & (~0U >> (32 - 8 * size));
+		return PCIBIOS_SUCCESSFUL;
+	}
+#endif
 	raw_spin_lock_irqsave(&pci->config_lock, flags);
 	result = kobox_host_call(pci->host.config_read(pci->host.context, offset, size, value));
 	raw_spin_unlock_irqrestore(&pci->config_lock, flags);
@@ -73,7 +109,7 @@ static int config_read(struct pci_bus *bus, unsigned int devfn,
 static int config_write(struct pci_bus *bus, unsigned int devfn,
 			int offset, int size, u32 value)
 {
-	struct hosted_pci *pci = container_of(bus->sysdata, struct hosted_pci, sysdata);
+	struct hosted_pci *pci = config_port(bus);
 	unsigned long flags;
 	int result;
 
@@ -155,6 +191,48 @@ static void release_memory_windows(struct hosted_pci *pci)
 	}
 }
 
+static int scan_firmware_slot(struct hosted_pci *pci)
+{
+	struct pci_dev *dev;
+	unsigned int i, bar;
+	int result = 0;
+
+	pci_lock_rescan_remove();
+	dev = pci_get_slot(pci->firmware_bus, pci->host.devfn);
+	if (dev || firmware_port) {
+		pci_dev_put(dev);
+		result = -EBUSY;
+		goto out;
+	}
+	firmware_port = pci;
+	pci->previous_ops = pci_bus_set_ops(pci->firmware_bus, &hosted_ops);
+	dev = pci_scan_single_device(pci->firmware_bus, pci->host.devfn);
+	if (!dev) {
+		result = -ENODEV;
+		goto restore;
+	}
+	for (i = 0; i < pci->host.window_count; i++) {
+		for (bar = 0; bar < PCI_STD_NUM_BARS; bar++)
+			if ((pci_resource_flags(dev, bar) & IORESOURCE_MEM) &&
+			    pci_resource_start(dev, bar) == pci->host.windows[i].start &&
+			    pci_resource_len(dev, bar) == pci->host.windows[i].length)
+				break;
+		if (bar == PCI_STD_NUM_BARS || pci_claim_resource(dev, bar)) {
+			result = -ENXIO;
+			pci_stop_and_remove_bus_device(dev);
+			goto restore;
+		}
+	}
+	pci->granted_device = dev;
+	goto out;
+restore:
+	pci_bus_set_ops(pci->firmware_bus, pci->previous_ops);
+	firmware_port = NULL;
+out:
+	pci_unlock_rescan_remove();
+	return result;
+}
+
 int kobox_linux_pci_scan(const struct kobox_linux_pci_host *host,
 			struct pci_host_bridge **bridge_out)
 {
@@ -219,6 +297,33 @@ int kobox_linux_pci_scan(const struct kobox_linux_pci_host *host,
 	pci->sysdata.domain = host->segment;
 	pci->sysdata.node = NUMA_NO_NODE;
 	raw_spin_lock_init(&pci->config_lock);
+#if KOBOX_BOOT_I915
+	if (opregion_exchange) {
+		unsigned long shadow = devm_get_free_pages(&bridge->dev, GFP_KERNEL | GFP_DMA32, 1);
+		if (!shadow || virt_to_phys((void *)shadow) > U32_MAX - 8191) {
+			pci_free_host_bridge(bridge);
+			return -ENOMEM;
+		}
+		if (!kobox_host_call(opregion_exchange((void *)shadow, 0))) {
+			/* Only mailbox 1 is serviced. In particular RVDA is not an
+			 * authorized guest address; the VBT comes from firmware_class. */
+			put_unaligned_le32(1, (void *)(shadow + 0x58));
+			put_unaligned_le32(0, (void *)(shadow + 0x100));
+			pci->opregion = (void *)shadow;
+		}
+	}
+#endif
+	if (KOBOX_BOOT_POWER && KOBOX_BOOT_INPUT)
+		pci->firmware_bus = pci_find_bus(host->segment, host->bus);
+	if (pci->firmware_bus) {
+		result = scan_firmware_slot(pci);
+		if (result) {
+			pci_free_host_bridge(bridge);
+			return result;
+		}
+		bridge->bus = pci->firmware_bus;
+		goto register_mmio;
+	}
 	for (index = 0; index < host->window_count; index++) {
 		const struct kobox_linux_pci_window *window = &host->windows[index];
 
@@ -228,8 +333,11 @@ int kobox_linux_pci_scan(const struct kobox_linux_pci_host *host,
 		};
 		/* PCI root-bus setup coalesces adjacent windows by releasing the
 		 * superseded resource. Register it first so Linux has a valid parent. */
-		result = request_resource(&iomem_resource, &pci->memory[index]);
-		if (result) {
+		struct resource *conflict = request_resource_conflict(&iomem_resource, &pci->memory[index]);
+		if (conflict) {
+			kobox_linux_boot_diagnostic("kobox-pci: BAR window %pR conflicts with %s %pR\n",
+				&pci->memory[index], conflict->name ?: "unnamed", conflict);
+			result = -EBUSY;
 			release_memory_windows(pci);
 			pci_free_host_bridge(bridge);
 			return result;
@@ -264,6 +372,7 @@ int kobox_linux_pci_scan(const struct kobox_linux_pci_host *host,
 		pci_free_host_bridge(bridge);
 		return result;
 	}
+	register_mmio:
 	for (index = 0; index < host->window_count; index++) {
 		const struct kobox_linux_pci_window *window = &host->windows[index];
 		u64 start = round_down(window->start, PAGE_SIZE);
@@ -297,6 +406,18 @@ int kobox_linux_pci_scan(const struct kobox_linux_pci_host *host,
 	return 0;
 }
 
+#if KOBOX_BOOT_I915
+int kobox_linux_i915_publish_outputs(struct pci_dev *dev)
+{
+	struct hosted_pci *pci = config_port(dev->bus);
+	if (!pci->opregion) return 0;
+	u8 *image = pci->opregion;
+	kobox_linux_boot_diagnostic("i915 OpRegion DRDY=%u DIDL[0]=%#x\n",
+		get_unaligned_le32(image + 0x100), get_unaligned_le32(image + 0x120));
+	return kobox_host_call(opregion_exchange(image, 1));
+}
+#endif
+
 int kobox_linux_pci_remove(struct pci_host_bridge *bridge)
 {
 	struct hosted_pci *pci;
@@ -316,9 +437,24 @@ int kobox_linux_pci_remove(struct pci_host_bridge *bridge)
 		pci->mmio_count = 0;
 	}
 	pci_lock_rescan_remove();
-	pci_stop_root_bus(bridge->bus);
-	pci_remove_root_bus(bridge->bus);
+	if (pci->firmware_bus) {
+		pci_stop_and_remove_bus_device(pci->granted_device);
+		pci_bus_set_ops(pci->firmware_bus, pci->previous_ops);
+		firmware_port = NULL;
+		bridge->bus = NULL;
+	} else {
+		pci_stop_root_bus(bridge->bus);
+		pci_remove_root_bus(bridge->bus);
+	}
 	pci_unlock_rescan_remove();
+#if KOBOX_BOOT_I915
+	if (pci->opregion) {
+		put_unaligned_le32(0, (u8 *)pci->opregion + 0x100);
+		result = kobox_host_call(opregion_exchange(pci->opregion, 1));
+		if (result)
+			kobox_linux_boot_diagnostic("i915 OpRegion withdraw status=%d\n", result);
+	}
+#endif
 	release_memory_windows(pci);
 	pci_free_host_bridge(bridge);
 	return 0;

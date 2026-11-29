@@ -19,6 +19,9 @@
 #include <linux/rwsem.h>
 #include <linux/xarray.h>
 
+/* Lazy views allocate pin slots only in ranges that actually fault. */
+struct fs_shared_pins { struct folio *folios[64]; };
+
 struct fs_shared_mapping { struct list_head exports; };
 
 struct fs_shared_export {
@@ -33,6 +36,8 @@ struct fs_shared_export {
 	size_t dirty_words;
 	u64 id, offset, flags, charged;
 	size_t count;
+	bool lazy;
+	struct xarray pins;
 	bool writable;
 	bool restore_evictable;
 };
@@ -41,9 +46,11 @@ struct kobox_linux_fs_shared {
 	struct list_head exports;
 	/* Index lifetime is covered by lock; exports retain mapping through file. */
 	struct xarray by_mapping;
+	/* All aliases share a single physical-page budget charge. */
+	struct xarray page_refs;
 	struct delayed_work maintenance;
 	struct kobox_linux_fs_shared_ops ops;
-	u64 bytes;
+	u64 bytes, refresh_scratch;
 	bool bound, closing;
 };
 
@@ -124,7 +131,7 @@ static int fs_shared_mkwrite(struct fs_shared_export *view, struct folio *folio,
 	return 0;
 }
 
-static void fs_shared_put_pages(struct folio **folios, size_t count)
+static void fs_shared_release_pins(struct folio **folios, size_t count)
 {
 	size_t i;
 	struct folio_batch batch;
@@ -140,6 +147,11 @@ static void fs_shared_put_pages(struct folio **folios, size_t count)
 			__folio_batch_release(&batch);
 		}
 	}
+}
+
+static void fs_shared_put_pages(struct folio **folios, size_t count)
+{
+	fs_shared_release_pins(folios, count);
 	kvfree(folios);
 }
 
@@ -157,6 +169,102 @@ static void fs_shared_restore_eviction(struct kobox_linux_fs_shared *shared,
  * folio. Pins prohibit allocator reuse; a parent RAM VMO reference does not.
  * Keep both old and new arrays alive until native TLB retirement succeeds.
  */
+/* Return one retained Linux page-cache reference for the native mapping.
+ * The caller holds registry write admission across lookup and publication. */
+static int fs_shared_pin_page(struct fs_shared_export *view, pgoff_t index,
+	struct folio **retained, u64 *pfn)
+{
+	struct address_space *mapping = view->file->f_mapping;
+	struct folio *folio = shmem_file(view->file) ?
+		shmem_read_folio(mapping, index) :
+		read_mapping_folio(mapping, index, view->file);
+	int error;
+
+	if (IS_ERR(folio))
+		return PTR_ERR(folio);
+	/* Include the reference in the caller's eviction-aware fault cleanup
+	 * even if the filesystem refuses writable access. */
+	*retained = folio;
+	error = fs_shared_mkwrite(view, folio, index);
+	if (error)
+		return error;
+	*pfn = page_to_pfn(folio_page(folio, index - folio->index));
+	return 0;
+}
+
+static struct folio *fs_shared_folio(struct fs_shared_export *view, size_t slot)
+{
+	struct fs_shared_pins *chunk;
+	if (!view->lazy)
+		return view->folios[slot];
+	chunk = xa_load(&view->pins, slot / 64);
+	return chunk ? chunk->folios[slot % 64] : NULL;
+}
+
+static u64 fs_shared_pfn(struct fs_shared_export *view, size_t slot)
+{
+	struct folio *folio = fs_shared_folio(view, slot);
+	pgoff_t index = (view->offset >> PAGE_SHIFT) + slot;
+	return folio ? page_to_pfn(folio_page(folio, index - folio->index)) : U64_MAX;
+}
+
+static void fs_shared_uncharge_page(struct kobox_linux_fs_shared *shared, u64 pfn)
+{
+	unsigned long refs = xa_to_value(xa_load(&shared->page_refs, pfn));
+	BUG_ON(!refs);
+	if (refs == 1) {
+		xa_erase(&shared->page_refs, pfn);
+		shared->bytes -= PAGE_SIZE;
+	} else {
+		/* Replacing an existing xarray value cannot allocate. */
+		BUG_ON(xa_err(xa_store(&shared->page_refs, pfn,
+			xa_mk_value(refs - 1), GFP_NOWAIT)));
+	}
+}
+
+static int fs_shared_charge_page(struct kobox_linux_fs_shared *shared, u64 pfn)
+{
+	unsigned long refs = xa_to_value(xa_load(&shared->page_refs, pfn));
+	int error;
+
+	if (refs == LONG_MAX)
+		return -EOVERFLOW;
+	if (!refs && shared->ops.budget_bytes - shared->bytes -
+	    shared->refresh_scratch < PAGE_SIZE) {
+		pr_warn_ratelimited("shared page budget exhausted: used=%llu scratch=%llu limit=%llu\n",
+			shared->bytes, shared->refresh_scratch, shared->ops.budget_bytes);
+		return -ENOMEM;
+	}
+	error = xa_err(xa_store(&shared->page_refs, pfn,
+		xa_mk_value(refs + 1), GFP_KERNEL));
+	if (!error && !refs)
+		shared->bytes += PAGE_SIZE;
+	return error;
+}
+
+/* Retain the new accounting before publishing refreshed aliases. On failure
+ * every old charge remains live until native retirement is acknowledged. */
+static int fs_shared_charge_pages(struct kobox_linux_fs_shared *shared,
+	const u64 *pages, size_t count)
+{
+	size_t i;
+	int error;
+
+	for (i = 0; i < count; i++) {
+		if (pages[i] == U64_MAX)
+			continue;
+		error = fs_shared_charge_page(shared, pages[i]);
+		if (error)
+			goto rollback;
+	}
+	return 0;
+rollback:
+	while (i--)
+		if (pages[i] != U64_MAX)
+			fs_shared_uncharge_page(shared, pages[i]);
+	return error;
+}
+
 static int fs_shared_pages(struct fs_shared_export *view,
 	struct folio ***out_folios, u64 **out_pages)
 {
@@ -174,9 +282,10 @@ static int fs_shared_pages(struct fs_shared_export *view,
 		goto fail;
 	for (i = 0; i < view->count; i++) {
 		pgoff_t index = (view->offset >> PAGE_SHIFT) + i;
-		struct folio *folio;
 
 		pages[i] = U64_MAX;
+		if (view->lazy && !fs_shared_folio(view, i))
+			continue;
 		if (size <= 0 || index > ((u64)(size - 1) >> PAGE_SHIFT))
 			continue;
 		/* An export already needs every in-file page. read_mapping_folio()
@@ -194,17 +303,9 @@ static int fs_shared_pages(struct fs_shared_export *view,
 			/* Match Linux's forced readahead cap of 2 MiB per batch. */
 			page_cache_ra_unbounded(&ractl, min(nr, batch_pages), 0);
 		}
-		folio = shmem_file(view->file) ? shmem_read_folio(mapping, index) :
-			read_mapping_folio(mapping, index, view->file);
-		if (IS_ERR(folio)) {
-			error = PTR_ERR(folio);
-			goto fail;
-		}
-		folios[i] = folio;
-		error = fs_shared_mkwrite(view, folio, index);
+		error = fs_shared_pin_page(view, index, &folios[i], &pages[i]);
 		if (error)
 			goto fail;
-		pages[i] = page_to_pfn(folio_page(folio, index - folio->index));
 	}
 	*out_folios = folios;
 	*out_pages = pages;
@@ -224,7 +325,7 @@ static void fs_shared_dirty_all(struct fs_shared_export *view)
 	 * through aliases that no longer have a PTE to harvest. Periodic and
 	 * sync admission use the native logical-page dirty bitmap instead. */
 	for (i = 0; i < view->count; i++) {
-		struct folio *folio = view->folios[i];
+		struct folio *folio = fs_shared_folio(view, i);
 		if (!folio)
 			continue;
 		/* Writeback can clean an exported folio between native writes.
@@ -256,7 +357,7 @@ static int fs_shared_collect_dirty(struct kobox_linux_fs_shared *shared,
 			bits &= bits - 1;
 			if (index >= view->count)
 				return -EPROTO;
-			folio = view->folios[index];
+			folio = fs_shared_folio(view, index);
 			if (!folio)
 				continue;
 			/* ext4 updates buffer-head dirty state under the folio lock.
@@ -270,6 +371,80 @@ static int fs_shared_collect_dirty(struct kobox_linux_fs_shared *shared,
 	return 0;
 }
 
+static u64 fs_shared_scratch(size_t count)
+{
+	return (u64)count * (sizeof(struct folio *) + sizeof(u64));
+}
+
+/* Small, fully sized shmem exports can be installed in one page-view RPC.
+ * Keep the pager attached for later truncate/grow. Large or budget-constrained
+ * views retain demand paging so a sparse mmap does not reserve backing. */
+static void fs_shared_clear_lazy_pins(struct kobox_linux_fs_shared *shared,
+	struct fs_shared_export *view)
+{
+	struct fs_shared_pins *chunk;
+	unsigned long index;
+
+	xa_for_each(&view->pins, index, chunk) {
+		for (size_t i = 0; i < ARRAY_SIZE(chunk->folios); i++)
+			if (chunk->folios[i])
+				fs_shared_uncharge_page(shared,
+					fs_shared_pfn(view, index * 64 + i));
+		fs_shared_release_pins(chunk->folios, ARRAY_SIZE(chunk->folios));
+		kfree(chunk);
+		view->charged -= sizeof(*chunk);
+		shared->bytes -= sizeof(*chunk);
+	}
+	xa_destroy(&view->pins);
+}
+
+static void fs_shared_seed_lazy_view(struct kobox_linux_fs_shared *shared,
+	struct fs_shared_export *view)
+{
+	const u64 length = (u64)view->count << PAGE_SHIFT;
+	const u64 size = i_size_read(file_inode(view->file));
+	const u64 available = shared->ops.budget_bytes - shared->bytes -
+		shared->refresh_scratch;
+	struct fs_shared_pins *chunk = NULL;
+
+	if (length > (16UL << 20) || available < length ||
+	    view->offset >= size ||
+	    view->count > DIV_ROUND_UP_ULL(size - view->offset, PAGE_SIZE))
+		return;
+	for (size_t i = 0; i < view->count; i++) {
+		struct folio *folio = NULL;
+		u64 pfn;
+
+		if (!(i % 64)) {
+			if (shared->ops.budget_bytes - shared->bytes -
+			    shared->refresh_scratch < sizeof(*chunk))
+				goto rollback;
+			chunk = kzalloc(sizeof(*chunk), GFP_KERNEL);
+			if (!chunk)
+				goto rollback;
+			if (xa_insert(&view->pins, i / 64, chunk, GFP_KERNEL)) {
+				kfree(chunk);
+				goto rollback;
+			}
+			view->charged += sizeof(*chunk);
+			shared->bytes += sizeof(*chunk);
+		}
+		if (fs_shared_pin_page(view, (view->offset >> PAGE_SHIFT) + i,
+			&folio, &pfn) || fs_shared_charge_page(shared, pfn)) {
+			if (folio)
+				folio_put(folio);
+			goto rollback;
+		}
+		chunk->folios[i % 64] = folio;
+		view->pages[i] = pfn;
+	}
+	return;
+rollback:
+	fs_shared_clear_lazy_pins(shared, view);
+	xa_init(&view->pins);
+	memset(view->pages, 0xff, view->count * sizeof(*view->pages));
+}
+
 static void fs_shared_drop(struct kobox_linux_fs_shared *shared,
 	struct fs_shared_export *view)
 {
@@ -281,9 +456,24 @@ static void fs_shared_drop(struct kobox_linux_fs_shared *shared,
   xa_erase(&shared->by_mapping, (unsigned long)view->file->f_mapping);
   kfree(view->group);
  }
-	shared->bytes -= view->charged;
 	if (view->writable)
 		mapping_unmap_writable(view->file->f_mapping);
+	if (view->lazy) {
+		fs_shared_clear_lazy_pins(shared, view);
+		if (fs_shared_scratch(view->count) == shared->refresh_scratch) {
+			struct fs_shared_export *remaining;
+			shared->refresh_scratch = 0;
+			list_for_each_entry(remaining, &shared->exports, link)
+				if (remaining->lazy)
+					shared->refresh_scratch = max(shared->refresh_scratch,
+						fs_shared_scratch(remaining->count));
+		}
+	}
+	shared->bytes -= view->charged;
+	if (!view->lazy)
+		for (size_t i = 0; i < view->count; i++)
+			if (view->pages[i] != U64_MAX)
+				fs_shared_uncharge_page(shared, view->pages[i]);
 	fs_shared_put_pages(view->folios, view->count);
 	kvfree(view->pages);
 	kvfree(view->dirty);
@@ -336,6 +526,7 @@ struct kobox_linux_fs_shared *kobox_linux_fs_shared_create(void)
 	init_rwsem(&shared->lock);
 	INIT_LIST_HEAD(&shared->exports);
 	xa_init(&shared->by_mapping);
+	xa_init(&shared->page_refs);
 	INIT_DELAYED_WORK(&shared->maintenance, fs_shared_maintenance);
 	return shared;
 }
@@ -389,6 +580,8 @@ void kobox_linux_fs_shared_destroy(struct kobox_linux_fs_shared *shared)
 	 */
 	BUG_ON(kobox_linux_fs_shared_close(shared));
 	xa_destroy(&shared->by_mapping);
+	BUG_ON(!xa_empty(&shared->page_refs));
+	xa_destroy(&shared->page_refs);
 	kfree(shared);
 }
 
@@ -580,7 +773,20 @@ int kobox_linux_fs_shared_leave(struct kobox_linux_fs_shared *shared, bool refre
 			if (!fs_shared_matches(view, guard))
 				continue;
 			status = fs_shared_pages(view, &folios, &pages);
-			if (!status && memcmp(pages, view->pages, view->count * sizeof(*pages))) {
+			bool charged = false;
+			bool changed = false;
+			if (!status) {
+				status = fs_shared_charge_pages(shared, pages, view->count);
+				charged = !status;
+			}
+			if (!status) {
+				for (size_t i = 0; i < view->count; ++i)
+					if (pages[i] != (view->lazy ? fs_shared_pfn(view, i) : view->pages[i])) {
+						changed = true;
+						break;
+					}
+			}
+			if (changed) {
 				status = shared->ops.refresh(shared->ops.context, view->id,
 					pages, view->count);
 				/* Native retirement ACK closes the last old-alias writes.
@@ -589,11 +795,34 @@ int kobox_linux_fs_shared_leave(struct kobox_linux_fs_shared *shared, bool refre
 					fs_shared_dirty_all(view);
 			}
 			if (!status) {
+				if (view->lazy) {
+					size_t i;
+					for (i = 0; i < view->count; i++) {
+						struct fs_shared_pins *chunk;
+						struct folio *old = fs_shared_folio(view, i);
+						if (!old)
+							continue;
+						chunk = xa_load(&view->pins, i / 64);
+						fs_shared_uncharge_page(shared, fs_shared_pfn(view, i));
+						chunk->folios[i % 64] = folios[i];
+						folios[i] = old;
+					}
+					fs_shared_put_pages(folios, view->count);
+					kvfree(pages);
+					continue;
+				}
+				for (size_t i = 0; i < view->count; i++)
+					if (view->pages[i] != U64_MAX)
+						fs_shared_uncharge_page(shared, view->pages[i]);
 				fs_shared_put_pages(view->folios, view->count);
 				kvfree(view->pages);
 				view->folios = folios;
 				view->pages = pages;
 			} else {
+				if (charged)
+					for (size_t i = 0; i < view->count; i++)
+						if (pages[i] != U64_MAX)
+							fs_shared_uncharge_page(shared, pages[i]);
 				// A Linux mutation may already have completed. Keep its old
 				// pins on native failure; never recycle still-aliased pages.
 				fs_shared_put_pages(folios, view->count);
@@ -697,7 +926,7 @@ bool kobox_linux_fs_shared_add_seals(struct kobox_linux_fs_shared *shared,
 		if (view->writable)
 			return false;
 		for (i = 0; i < view->count; i++)
-			if (view->folios[i] && check_add_overflow(capacity,
+			if (fs_shared_folio(view, i) && check_add_overflow(capacity,
 				(size_t)1, &capacity)) {
 				*result = -ENOMEM;
 				return true;
@@ -750,8 +979,8 @@ bool kobox_linux_fs_shared_add_seals(struct kobox_linux_fs_shared *shared,
 		list_for_each_entry(view, &shared->exports, link)
 			if (view->file->f_mapping == mapping)
 				for (i = 0; i < view->count; i++)
-					if (view->folios[i])
-						pins[count++] = view->folios[i];
+					if (fs_shared_folio(view, i))
+						pins[count++] = fs_shared_folio(view, i);
 		sort(pins, count, sizeof(*pins), fs_shared_folio_order, NULL);
 		lru_add_drain();
 		for (scan = 0; scan <= 4; scan++) {
@@ -785,13 +1014,86 @@ done:
 	return true;
 }
 
+/* Serialize fault publication with truncate, refresh and retirement. The
+ * native callback checks the port generation and pending request before a
+ * client can see the borrowed page. */
+int kobox_linux_fs_shared_fault(struct kobox_linux_fs_shared *shared, u64 id,
+	u64 generation, u64 request, u64 offset)
+{
+	struct fs_shared_export *view;
+	int error = -ESTALE;
+
+	if (!shared || !request || !IS_ALIGNED(offset, PAGE_SIZE))
+		return -EINVAL;
+	down_write(&shared->lock);
+	list_for_each_entry(view, &shared->exports, link) {
+		size_t slot = offset >> PAGE_SHIFT;
+		struct folio *folio = NULL;
+		u64 pfn;
+
+		if (view->id != id || !view->lazy)
+			continue;
+		if (slot >= view->count ||
+		    view->offset + offset >= i_size_read(file_inode(view->file))) {
+			error = -ENXIO;
+			break;
+		}
+		struct fs_shared_pins *chunk = xa_load(&view->pins, slot / 64);
+		if (chunk && chunk->folios[slot % 64]) {
+			error = shared->ops.supply(shared->ops.context, id, generation,
+				request, offset, fs_shared_pfn(view, slot));
+			break;
+		}
+		if (!chunk) {
+			if (shared->ops.budget_bytes - shared->bytes - shared->refresh_scratch < sizeof(*chunk)) {
+				error = -ENOMEM;
+				break;
+			}
+			chunk = kzalloc(sizeof(*chunk), GFP_KERNEL);
+			if (!chunk) {
+				error = -ENOMEM;
+				break;
+			}
+			error = xa_insert(&view->pins, slot / 64, chunk, GFP_KERNEL);
+			if (error) {
+				kfree(chunk);
+				break;
+			}
+			view->charged += sizeof(*chunk);
+			shared->bytes += sizeof(*chunk);
+		}
+		error = fs_shared_pin_page(view, (view->offset + offset) >> PAGE_SHIFT,
+			&folio, &pfn);
+		bool charged = false;
+		if (!error) {
+			error = fs_shared_charge_page(shared, pfn);
+			charged = !error;
+		}
+		if (!error)
+			error = shared->ops.supply(shared->ops.context, id, generation,
+				request, offset, pfn);
+		if (error) {
+			if (charged)
+				fs_shared_uncharge_page(shared, pfn);
+			if (folio)
+				folio_put(folio);
+			break;
+		}
+		chunk->folios[slot % 64] = folio;
+		break;
+	}
+	up_write(&shared->lock);
+	return error;
+}
+
 int kobox_linux_fs_shared_export(struct kobox_linux_fs_shared *shared,
 	struct file *file, u64 client, u64 sequence, u64 offset, u64 length,
 	u64 flags, u32 prot, u64 *id, u64 *file_size)
 {
 	struct fs_shared_export *view;
 	struct fs_shared_export *other;
-	u64 count, charged, dirty_bytes;
+	u64 count, charged, dirty_bytes, scratch;
+	bool lazy;
 	vm_flags_t vm_flags;
 	int error;
 
@@ -836,8 +1138,22 @@ int kobox_linux_fs_shared_export(struct kobox_linux_fs_shared *shared,
 	dirty_bytes = (flags & 1) ? DIV_ROUND_UP_ULL(count, 64) * sizeof(u64) : 0;
 	if (charged > U64_MAX - dirty_bytes)
 		return -ENOMEM;
+	lazy = shmem_file(file) && shared->ops.create_lazy && shared->ops.supply;
+	if (lazy) {
+		/* Dense staging vectors live only under the registry write lock.
+		 * Bound their peak independently of persistent alias accounting. */
+		if (count > shared->ops.budget_bytes / (sizeof(u64) + sizeof(void *)))
+			return -ENOMEM;
+		charged = sizeof(*view) + sizeof(struct fs_shared_mapping);
+	}
 	charged += dirty_bytes;
-	if (charged > shared->ops.budget_bytes || shared->bytes > shared->ops.budget_bytes - charged)
+	/* Metadata belongs to each view. Physical pages are charged below by
+	 * PFN, so overlapping mappings of one file do not consume its RAM
+	 * budget repeatedly. New pages on grow are charged before publication. */
+	scratch = lazy ? max(shared->refresh_scratch, fs_shared_scratch(count)) :
+		shared->refresh_scratch;
+	if (charged > shared->ops.budget_bytes - scratch ||
+	    shared->bytes > shared->ops.budget_bytes - scratch - charged)
 		return -ENOMEM;
 	view = kzalloc(sizeof(*view), GFP_KERNEL);
 	if (!view)
@@ -854,6 +1170,8 @@ int kobox_linux_fs_shared_export(struct kobox_linux_fs_shared *shared,
 
 	view->offset = offset;
 	view->count = count;
+	view->lazy = lazy;
+	xa_init(&view->pins);
 	view->flags = flags;
 	view->charged = charged;
 	view->writable = flags & 1;
@@ -887,16 +1205,51 @@ int kobox_linux_fs_shared_export(struct kobox_linux_fs_shared *shared,
 		if (error)
 			goto fail;
 	}
-	error = fs_shared_pages(view, &view->folios, &view->pages);
+	shared->bytes += charged;
+	if (lazy) {
+		view->pages = kvmalloc_array(count, sizeof(*view->pages), GFP_KERNEL);
+		error = view->pages ? 0 : -ENOMEM;
+		if (!error) {
+			u64 previous_scratch = shared->refresh_scratch;
+
+			memset(view->pages, 0xff, count * sizeof(*view->pages));
+			shared->refresh_scratch = scratch;
+			fs_shared_seed_lazy_view(shared, view);
+			shared->refresh_scratch = previous_scratch;
+		}
+	} else {
+		error = fs_shared_pages(view, &view->folios, &view->pages);
+		if (!error)
+			error = fs_shared_charge_pages(shared, view->pages, view->count);
+		if (error) {
+			shared->bytes -= charged;
+			if (view->writable)
+				mapping_unmap_writable(file->f_mapping);
+			goto fail;
+		}
+	}
 	if (!error)
-		error = shared->ops.create(shared->ops.context, client, sequence,
+		error = (lazy ? shared->ops.create_lazy : shared->ops.create)(shared->ops.context, client, sequence,
 			view->pages, view->count, flags, &view->id);
 	if (error) {
+		if (lazy)
+			fs_shared_clear_lazy_pins(shared, view);
+		else
+			for (size_t i = 0; i < view->count; i++)
+				if (view->pages[i] != U64_MAX)
+					fs_shared_uncharge_page(shared, view->pages[i]);
+		shared->bytes -= view->charged;
 		if (view->writable)
 			mapping_unmap_writable(file->f_mapping);
 		goto fail;
 	}
-	shared->bytes += charged;
+	if (lazy) {
+		kvfree(view->folios);
+		kvfree(view->pages);
+		view->folios = NULL;
+		view->pages = NULL;
+	}
+	shared->refresh_scratch = scratch;
 	list_add_tail(&view->link, &shared->exports);
 	list_add_tail(&view->mapping_link, &view->group->exports);
 	fs_shared_dirty_all(view);

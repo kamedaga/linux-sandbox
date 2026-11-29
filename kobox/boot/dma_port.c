@@ -646,9 +646,8 @@ static int map_pages_impl(struct iommu_domain *domain, unsigned long iova,
 			if (pin && !folio_try_get(folio)) {
 				stage = "pin-page";
 				raw_spin_unlock_irqrestore(&dma->lock, flags);
-				dma_xa_release(&dma->pages, key);
 				result = -EFAULT;
-				goto rollback;
+				goto release_reservations;
 			}
 			stage = "store-pages";
 			result = xa_err(xa_store(&dma->pages, key, page, GFP_NOWAIT));
@@ -667,12 +666,16 @@ static int map_pages_impl(struct iommu_domain *domain, unsigned long iova,
 			}
 		}
 		raw_spin_unlock_irqrestore(&dma->lock, flags);
+		/* The stores replaced both reservations on success. */
+		if (!result) {
+			stored++;
+			continue;
+		}
+release_reservations:
 		dma_xa_release(&dma->pages, key);
 		if (host->map_page_list)
 			dma_xa_release(&dma->states, key);
-		if (result)
-			goto rollback;
-		stored++;
+		goto rollback;
 	}
 	if (host->map_page_list) {
 		*mapped = length;

@@ -46,6 +46,7 @@ struct kobox_linux_fs_table {
 	struct kobox_linux_fs_port owner;
 	struct path root;
 	struct xarray files;
+	struct xarray private_memfds;
 	struct kobox_fs_handle_cache latest;
 	struct mutex lock;
 	unsigned long next;
@@ -82,6 +83,7 @@ struct kobox_linux_fs_port *kobox_linux_fs_create(struct vfsmount *mnt)
 	table->root.dentry = mnt->mnt_root;
 	path_get(&table->root);
 	xa_init(&table->files);
+	xa_init(&table->private_memfds);
 	mutex_init(&table->lock);
 	table->next = 1;
 	return port;
@@ -104,6 +106,7 @@ void kobox_linux_fs_destroy(struct kobox_linux_fs_port *port)
 	if (table->latest.file)
 		filp_close(table->latest.file, table);
 	xa_destroy(&table->files);
+	xa_destroy(&table->private_memfds);
 	path_put(&table->root);
 	kfree(table);
 }
@@ -530,6 +533,7 @@ int kobox_linux_fs_close(struct kobox_linux_fs_port *port,
 		return -EBADF;
 	mutex_lock(&port->table->lock);
 	file = kobox_fs_handle_erase(&port->table->latest, &port->table->files, handle);
+	xa_erase(&port->table->private_memfds, handle);
 	mutex_unlock(&port->table->lock);
 	if (!file)
 		return -EBADF;
@@ -2045,19 +2049,25 @@ int kobox_linux_fs_accessat(struct kobox_linux_fs_port *port,
 	const struct cred *saved;
 	struct pt_regs regs = {.si = (unsigned long)name, .dx = mode,
 		.r10 = flags};
-	int fd, error;
+	bool needs_dirfd;
+	int fd = AT_FDCWD, error;
 
 	if (!port || !cred || !name)
 		return -EINVAL;
 	if (!fs_native_input_allowed())
 		return -EOPNOTSUPP;
-	error = fs_fd_scope_begin(&fds);
-	if (error)
-		return error;
-	fd = fs_directory_fd(port, directory, name);
-	if (fd < 0 && fd != AT_FDCWD) {
-		error = fd;
-		goto out_fds;
+	/* AT_FDCWD resolves against the scoped filesystem root. Only a
+	 * relative path with a directory handle needs a borrowed Linux fd. */
+	needs_dirfd = directory && *name != '/';
+	if (needs_dirfd) {
+		error = fs_fd_scope_begin(&fds);
+		if (error)
+			return error;
+		fd = fs_borrow_fd(port, directory);
+		if (fd < 0) {
+			error = fd;
+			goto out_fds;
+		}
 	}
 	saved = override_creds(cred);
 	error = fs_scope_begin(port, 0, NULL, 0, &fs);
@@ -2071,8 +2081,18 @@ int kobox_linux_fs_accessat(struct kobox_linux_fs_port *port,
 	}
 	revert_creds(saved);
 out_fds:
-	fs_fd_scope_end(&fds);
+	if (needs_dirfd)
+		fs_fd_scope_end(&fds);
 	return error;
+}
+
+/* Only the creating client's original handle carries authority to fill this
+ * anonymous file. Namespace opens and cross-client transfers never gain it. */
+bool kobox_linux_fs_private_memfd(struct kobox_linux_fs_port *view,
+                                 const struct cred *cred)
+{
+	return view->pinned[0] && view->pinned[0]->f_cred == cred &&
+	       xa_load(&view->table->private_memfds, view->handles[0]) == xa_mk_value(1);
 }
 
 int kobox_linux_fs_memfd_create(struct kobox_linux_fs_port *port,
@@ -2101,8 +2121,14 @@ int kobox_linux_fs_memfd_create(struct kobox_linux_fs_port *port,
 		 */
 		file = file_close_fd(fd);
 		error = file ? fs_install(port, file, handle) : -EIO;
-		if (file && error)
+		if (file && error) {
 			fput(file);
+		} else if (!error) {
+			error = xa_insert(&port->table->private_memfds, *handle,
+					  xa_mk_value(1), GFP_KERNEL);
+			if (error)
+				kobox_linux_fs_close(port, cred, *handle);
+		}
 	}
 	revert_creds(saved);
 	fs_fd_scope_end(&scope);

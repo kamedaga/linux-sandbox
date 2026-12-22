@@ -49,6 +49,7 @@ BLOCK_SOURCES = (
 FS_SOURCES = (
     "kobox/boot/fs_port.c",
     "kobox/boot/fs_shared.c",
+    "kobox/boot/fs_selinux.c",
     "kobox/boot/fs_service.c",
     "kobox/boot/fs_worker.c",
     "kobox/boot/fs_executor.c",

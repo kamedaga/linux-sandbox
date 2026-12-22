@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include "fs_selinux.h"
 #include "fs_exec.h"
 #include <linux/file.h>
+#include <linux/mount.h>
+#include <linux/cred.h>
 #include <linux/refcount.h>
 #include <linux/slab.h>
 #include <linux/xarray.h>
@@ -70,6 +73,13 @@ int kobox_linux_exec_open(struct kobox_linux_exec_table *table,
 	struct kobox_linux_fs_port *port, const struct cred *cred, u64 client,
 	u64 directory, const char *name, u64 *handle)
 {
+	return kobox_linux_exec_open_at(table, port, cred, client, directory, name, 0, handle);
+}
+
+int kobox_linux_exec_open_at(struct kobox_linux_exec_table *table,
+	struct kobox_linux_fs_port *port, const struct cred *cred, u64 client,
+	u64 directory, const char *name, unsigned int flags, u64 *handle)
+{
 	struct kobox_linux_exec_file *entry;
 	int error;
 
@@ -87,7 +97,7 @@ int kobox_linux_exec_open(struct kobox_linux_exec_table *table,
 	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
 	if (!entry)
 		return -ENOMEM;
-	entry->file = kobox_linux_fs_open_exec(port, cred, directory, name);
+	entry->file = kobox_linux_fs_open_exec_at(port, cred, directory, name, flags);
 	if (IS_ERR(entry->file)) {
 		error = PTR_ERR(entry->file);
 		kfree(entry);
@@ -190,4 +200,53 @@ int kobox_linux_exec_stat(struct kobox_linux_exec_file *file,
 	const struct cred *cred, int flags, u32 mask, struct kstat *stat)
 {
 	return file ? kobox_linux_fs_exec_getattr(file->file, cred, flags, mask, stat) : -EBADF;
+}
+
+/* set-ID と file capability は同じ inode の状態から取得する。
+ * 変更中の chmod、chown、setxattr とは inode ロックで直列化する。 */
+int kobox_linux_exec_attributes(struct kobox_linux_exec_file *entry,
+                                const struct cred *cred,
+                                const struct fs_exec_request *request,
+                                struct fs_exec_attributes *out)
+{
+	struct file *file = entry->file;
+	struct inode *inode = file_inode(file);
+	struct mnt_idmap *idmap = file_mnt_idmap(file);
+	struct cpu_vfs_cap_data caps;
+	const struct cred *saved;
+	int error = 0;
+
+	memset(out, 0, sizeof(*out));
+
+	saved = override_creds(cred);
+	inode_lock_shared(inode);
+
+	out->size = i_size_read(inode);
+	out->mode = inode->i_mode;
+	out->uid = from_kuid(cred->user_ns, vfsuid_into_kuid(i_uid_into_vfsuid(idmap, inode)));
+	out->gid = from_kgid(cred->user_ns, vfsgid_into_kgid(i_gid_into_vfsgid(idmap, inode)));
+	out->nosuid = !mnt_may_suid(file->f_path.mnt);
+
+	if (out->uid == (unsigned)-1 || out->gid == (unsigned)-1)
+		out->nosuid = 1;
+
+	if (!out->nosuid) {
+		error = get_vfs_caps_from_disk(idmap, file->f_path.dentry, &caps);
+		if (!error) {
+			out->has_caps = 1;
+			out->permitted = caps.permitted.val;
+			out->inheritable = caps.inheritable.val;
+			out->effective = !!(caps.magic_etc & VFS_CAP_FLAGS_EFFECTIVE);
+		} else if (error == -ENODATA) {
+			error = 0;
+		}
+	}
+
+	if (!error)
+		error = kobox_exec_domain(inode, request, out);
+
+	inode_unlock_shared(inode);
+	revert_creds(saved);
+
+	return error;
 }

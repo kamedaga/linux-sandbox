@@ -460,6 +460,7 @@ def build_inputs(arguments):
     prepare_build(arguments, identity)
     arguments.architecture_include = arguments.source_tree / "kobox/task/include"
     arguments.extra_include_dirs = [
+        arguments.canonical_build_dir / "security/selinux",
         arguments.source_tree / "kobox/boot/include",
         arguments.source_tree.parent / "protocol/include",
     ]

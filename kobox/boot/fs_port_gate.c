@@ -1852,7 +1852,7 @@ int kobox_linux_fs_record_lock_verify(const struct kobox_fs_image *image,
     LOCK_CHECK(kobox_linux_fs_getlk(b,cred,hb,F_UNLCK,0,0,&conflict)==-EINVAL);
     LOCK_CHECK(kobox_linux_fs_getlk(b,cred,hb,F_WRLCK,0,-1,&conflict)==-EINVAL);
     LOCK_CHECK(kobox_linux_fs_getlk(b,cred,hb,F_WRLCK,OFFSET_MAX,2,&conflict)==-EOVERFLOW);
-    LOCK_CHECK(!kobox_linux_fs_dup_to(a,a,cred,ha,&alias));
+    LOCK_CHECK(!kobox_linux_fs_dup_to(a, a, cred, cred, ha, &alias));
     LOCK_CHECK(!kobox_linux_fs_close(a,cred,alias));alias=0;
     LOCK_CHECK(!kobox_linux_fs_getlk(b,cred,hb,F_WRLCK,8192,1,&conflict)&&conflict.type==F_UNLCK);
     LOCK_CHECK(!kobox_linux_fs_setlk(a,cred,ha,F_WRLCK,0,1));

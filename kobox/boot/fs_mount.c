@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include "fs_selinux.h"
 #include "fs_mount.h"
 #include "../memory/reporting.h"
 #include "fs_backlight.h"
@@ -26,6 +27,7 @@ struct kobox_linux_fs_mount {
 	struct path root;
 	struct kobox_linux_fs_service *service;
 	unsigned int submounts;
+	bool selinux_mounted;
 	bool backlight_mounted;
 	bool backlight_registered;
 	bool private_sysfs_mounted;
@@ -201,6 +203,31 @@ static int fs_unmount_path(const char *name)
 	return path_umount(&path, 0);
 }
 
+#ifdef CONFIG_SECURITY_SELINUX
+static int mount_selinux(struct kobox_linux_fs_mount *mount)
+{
+	struct path point;
+	int error;
+
+	error = fs_make_node("/sys/fs", S_IFDIR | 0755, 0);
+	if (error && error != -EEXIST)
+		return error;
+	error = fs_make_node("/sys/fs/selinux", S_IFDIR | 0755, 0);
+	if (error && error != -EEXIST)
+		return error;
+	error = kern_path("/sys/fs/selinux", LOOKUP_DIRECTORY, &point);
+	if (error)
+		return error;
+
+	error = path_mount(NULL, &point, "selinuxfs",
+			   MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
+	path_put(&point);
+	if (!error)
+		mount->selinux_mounted = true;
+	return error;
+}
+#endif
+
 /* Only the backlight subtree enters the published root. Keep storage's
  * PCI and block class trees in its private boot namespace. */
 static int mount_backlight_class(struct kobox_linux_fs_mount *mount)
@@ -333,6 +360,8 @@ int kobox_linux_fs_mount_open(struct kobox_linux_fs_mount **out,
 		result = PTR_ERR(old);
 		goto put_root;
 	}
+	if (config->root_kind == KOBOX_FS_ROOT_DISK)
+		result = kobox_selinux_start();
 	/* Runtime tmpfs semantics and accounting belong to upstream. The root
 	 * image only supplies the namespace directories, never copied contents. */
 	const char * const parents[] = { "/dev" };
@@ -355,6 +384,10 @@ int kobox_linux_fs_mount_open(struct kobox_linux_fs_mount **out,
 		if (!result)
 			mount->submounts++;
 	}
+#ifdef CONFIG_SECURITY_SELINUX
+	if (!result && config->root_kind == KOBOX_FS_ROOT_DISK)
+		result = mount_selinux(mount);
+#endif
 	if (!result)
 		result = kobox_linux_fs_benchmark(mount->root.mnt);
 	if (!result) {
@@ -416,6 +449,12 @@ int kobox_linux_fs_mount_close(struct kobox_linux_fs_mount *mount)
 	 * or letting a driver's last references outlive its unload boundary. */
 	task_work_run();
 	flush_delayed_fput();
+	if (mount->selinux_mounted) {
+		result = fs_unmount_path(FS_ROOT_PATH "/sys/fs/selinux");
+		if (result)
+			return result;
+		mount->selinux_mounted = false;
+	}
 	if (mount->backlight_mounted) {
 		result = fs_unmount_path(FS_ROOT_PATH "/sys/class/backlight");
 		if (result)

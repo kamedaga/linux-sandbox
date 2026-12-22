@@ -146,7 +146,8 @@ def main():
                  "fs_worker.c", "fs_worker.h", "fs_worker_gate.c", "fs_worker_gate.h",
                  "fs_shared_gate.c", "fs_shared_gate.h",
                  "fs_bench.c", "fs_bench.h",
-                 "fs_exec.c", "fs_exec.h",
+                 "fs_exec.c", "fs_exec.h", "fs_exec_attributes.h", "fs_xattr.h",
+                 "fs_selinux.c", "fs_selinux.h",
                  "fs_mount.c", "fs_mount.h", "fs_port_gate.c", "fs_port_gate.h",
                  "fs_workload.c", "fs_workload.h", "fs_port_native.c", "boot_test.c",
                  "sources.py", "build_fs_port_test.sh", "test_fs_port.py"):

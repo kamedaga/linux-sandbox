@@ -2,13 +2,20 @@
 #ifndef KOBOX_BOOT_FS_EXEC_H
 #define KOBOX_BOOT_FS_EXEC_H
 #include "fs_port.h"
+#include "fs_exec_attributes.h"
+struct kobox_linux_exec_file;
+
+int kobox_linux_exec_attributes(struct kobox_linux_exec_file *, const struct cred *,
+                               const struct fs_exec_request *, struct fs_exec_attributes *);
 
 struct kobox_linux_exec_table;
-struct kobox_linux_exec_file;
 struct kobox_linux_exec_table *kobox_linux_exec_create(void);
 /* Quiesce table users before destroy. Pinned objects own their Linux file
  * independently, and keep deny-write until the last operation releases it. */
 void kobox_linux_exec_destroy(struct kobox_linux_exec_table *);
+int kobox_linux_exec_open_at(struct kobox_linux_exec_table *,
+    struct kobox_linux_fs_port *, const struct cred *, u64, u64, const char *,
+    unsigned int, u64 *);
 int kobox_linux_exec_open(struct kobox_linux_exec_table *,
     struct kobox_linux_fs_port *, const struct cred *, u64 client,
     u64 directory, const char *name, u64 *handle);

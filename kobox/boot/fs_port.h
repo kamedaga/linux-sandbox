@@ -20,6 +20,10 @@ int kobox_linux_fs_snapshot_stat(struct kobox_linux_fs_port *, const struct cred
  * an ordinary client handle table. */
 struct file *kobox_linux_fs_open_exec(struct kobox_linux_fs_port *,
     const struct cred *, u64 directory, const char *name);
+struct file *kobox_linux_fs_open_exec_at(struct kobox_linux_fs_port *,
+    const struct cred *, u64, const char *, unsigned int);
+ssize_t kobox_linux_fs_xattr(struct kobox_linux_fs_port *, const struct cred *,
+    u64, const char *, unsigned int, unsigned int, const char *, void *, size_t, unsigned int);
 int kobox_linux_fs_exec_getattr(struct file *, const struct cred *,
     int flags, u32 mask, struct kstat *);
 
@@ -60,7 +64,8 @@ ssize_t kobox_linux_fs_readlinkat(struct kobox_linux_fs_port *port,
 				 const char *name, void *buffer, size_t count);
 int kobox_linux_fs_dup_to(struct kobox_linux_fs_port *port,
 			 struct kobox_linux_fs_port *target,
-			 const struct cred *cred, u64 handle, u64 *duplicate);
+			 const struct cred *source_cred, const struct cred *target_cred,
+			 u64 handle, u64 *duplicate);
 struct kstatfs;
 ssize_t kobox_linux_fs_readlink_handle(struct kobox_linux_fs_port *port,
 				      u64 handle, void *buffer, size_t count,

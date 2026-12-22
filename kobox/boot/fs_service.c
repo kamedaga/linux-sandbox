@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include "fs_xattr.h"
+#include <linux/xattr.h>
+#include "fs_selinux.h"
 #include "fs_service.h"
 #include "fs_namespace.h"
 #include "fs_port_internal.h"
@@ -353,7 +356,8 @@ static struct fs_view *fs_register_view(struct kobox_linux_fs_service *service,
 static int fs_service_register_pid(struct kobox_linux_fs_service *service,
 				   u64 id, u64 credential_generation,
 				   const struct cred *cred, u64 rights, pid_t pid,
-				   u64 parent, const struct fs_layout *layout)
+				   u64 parent, const struct fs_layout *layout,
+				   bool selinux_admin)
 {
 	struct fs_authority *authority;
 	struct fs_client *client;
@@ -386,6 +390,7 @@ static int fs_service_register_pid(struct kobox_linux_fs_service *service,
 		return error;
 	}
 	RCU_INIT_POINTER(client->authority, authority);
+	client->port->selinux_admin = selinux_admin;
 	client->port->shared = service->shared;
 	kobox_linux_fs_set_pid(client->port, pid);
 	client->logical_pid=pid;
@@ -409,7 +414,7 @@ int kobox_linux_fs_service_register(struct kobox_linux_fs_service *service,
 {
     /* Internal native owners/gates have no Linux userspace process identity.
      * Ordinary client registration goes through manager-authenticated control. */
-    return fs_service_register_pid(service,id,generation,cred,rights,0,0,NULL);
+    return fs_service_register_pid(service, id, generation, cred, rights, 0, 0, NULL, false);
 }
 
 int kobox_linux_fs_service_credentials(struct kobox_linux_fs_service *service,
@@ -479,7 +484,7 @@ int kobox_linux_fs_service_transfer(struct kobox_linux_fs_service *service,
 	to = fs_client_get(service, target, 0, &to_cred, NULL);
 	error = PTR_ERR_OR_ZERO(to);
 	if (!error) {
-		error = kobox_linux_fs_dup_to(from->port, to->port, from_cred,
+		error = kobox_linux_fs_dup_to(from->port, to->port, from_cred, to_cred,
 					      handle, duplicate);
 		put_cred(to_cred);
 		fs_client_put(to);
@@ -563,6 +568,36 @@ static const char *fs_path(const u8 *bytes, kb2_fs_span_t span)
 	return span.length ? (const char *)bytes + span.offset : NULL;
 }
 
+
+static s64 fs_xattr(struct kobox_linux_fs_port *port, const struct cred *cred,
+		const kb2_fs_request_t *r, const u8 *bytes, u8 *data,
+		size_t capacity, kb2_fs_response_t *reply)
+{
+	bool read = r->mode == FS_XATTR_GET || r->mode == FS_XATTR_LIST;
+	void *value;
+	ssize_t result;
+
+	if (r->opcode != (read ? KB2_FILESYSTEM_OP_STATX : KB2_FILESYSTEM_OP_FCHMODAT))
+		return -EINVAL;
+	if (r->flags > UINT_MAX || r->mask & ~(XATTR_CREATE | XATTR_REPLACE))
+		return -EINVAL;
+	if (read && r->length > capacity)
+		return -EMSGSIZE;
+	if (!read && r->length != r->data.length)
+		return -EINVAL;
+
+	/* 空の値を設定するときも削除と区別する。 */
+	value = read ? data : (void *)(bytes + r->data.offset);
+	if (!r->length)
+		value = r->mode == FS_XATTR_SET ? (void *)"" : NULL;
+	result = kobox_linux_fs_xattr(port, cred, r->handle, fs_path(bytes, r->path),
+			r->flags, r->mode, fs_path(bytes, r->second_path),
+			value, r->length, r->mask);
+	if (read && r->length && result > 0)
+		reply->data_length = result;
+	return result;
+}
+
 static s64 fs_execute_locked(struct kobox_linux_fs_port *port, const struct cred *cred,
 		      const kb2_fs_request_t *r, const u8 *bytes,
 		      u8 *data, size_t capacity, kb2_fs_response_t *reply,
@@ -580,6 +615,9 @@ static s64 fs_execute_locked(struct kobox_linux_fs_port *port, const struct cred
 	struct timespec64 times[2], *time_arg = NULL;
 	s64 result;
 	size_t count;
+
+	if (r->mode >= FS_XATTR_GET && r->mode <= FS_XATTR_REMOVE)
+		return fs_xattr(port, cred, r, bytes, data, capacity, reply);
 
 	switch (r->opcode) {
 	case KB2_FILESYSTEM_OP_EXEC_OPEN:
@@ -1526,6 +1564,10 @@ static struct cred *fs_credentials_decode(const kb2_fs_request_t *r,
 	cred->cap_inheritable = (kernel_cap_t){wire.cap_inheritable};
 	cred->cap_ambient = (kernel_cap_t){wire.cap_ambient};
 	cred->securebits = wire.securebits;
+	error = kobox_selinux_subject(cred, fs_path(snapshot, r->path),
+				      fs_path(snapshot, r->second_path));
+	if (error)
+		goto out_cred;
 	user = alloc_uid(cred->uid);
 	if (!user) {
 		error = -ENOMEM;
@@ -1556,13 +1598,13 @@ static s64 fs_exec_control(struct kobox_linux_fs_request *job)
 	s64 result;
 
 	if (r->opcode == KB2_FILESYSTEM_OP_EXEC_OPEN) {
-		if (!r->path.length || r->flags || r->resolve || r->data.length ||
+		if (!r->path.length || (r->flags & ~(u64)(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)) || r->resolve || r->data.length ||
 		    r->groups.length)
 			result = -EINVAL;
 		else {
-			result = kobox_linux_exec_open(service->exec, &job->files, cred,
+			result = kobox_linux_exec_open_at(service->exec, &job->files, cred,
 				r->client, r->handle, (const char *)bytes + r->path.offset,
-				&reply->handle);
+				r->flags, &reply->handle);
 			if (!result) {
 				/* A concurrently retired client cannot leave a guard that
 				 * was installed after unregister's no-allocation sweep.
@@ -1589,6 +1631,22 @@ static s64 fs_exec_control(struct kobox_linux_fs_request *job)
 				kobox_linux_exec_pread(file, cred, data, r->length, r->offset);
 			if (result > 0)
 				reply->data_length = result;
+		} else if (r->length == sizeof(struct fs_exec_attributes)) {
+			struct fs_exec_attributes attributes;
+
+			if (capacity < sizeof(attributes))
+				return -EMSGSIZE;
+
+			struct fs_exec_request request;
+
+			if (r->data.length != sizeof(request))
+				return -EINVAL;
+			memcpy(&request, bytes + r->data.offset, sizeof(request));
+			result = kobox_linux_exec_attributes(file, cred, &request, &attributes);
+			if (!result) {
+				memcpy(data, &attributes, sizeof(attributes));
+				reply->data_length = sizeof(attributes);
+			}
 		} else {
 			result = capacity < KB2_FILESYSTEM_STATX_SIZE ? -EMSGSIZE :
 				r->flags > INT_MAX ? -EINVAL :
@@ -1782,7 +1840,8 @@ static s64 fs_control_execute(struct kobox_linux_fs_request *job)
 				fs_service_register_pid(service, r->client,
 					r->credential_generation, cred, r->capabilities, (pid_t)r->offset,
 					r->handle, r->length ? (const struct fs_layout *)
-					(job->snapshot + r->data.offset + r->data.length) : NULL) :
+					(job->snapshot + r->data.offset + r->data.length) : NULL,
+					r->flags & FS_REGISTER_SELINUX_ADMIN) :
 				kobox_linux_fs_service_credentials(service, r->client,
 					r->credential_generation, cred, r->capabilities);
 			if (!result && r->opcode == KB2_FILESYSTEM_OP_CLIENT_REGISTER && r->length)
@@ -1794,7 +1853,7 @@ static s64 fs_control_execute(struct kobox_linux_fs_request *job)
 		return kobox_linux_fs_service_unregister(service, r->client);
 	case KB2_FILESYSTEM_OP_TRANSFER_DUP:
 		return kobox_linux_fs_dup_to(&job->files, job->target->port,
-			job->cred, r->handle, &job->reply.handle);
+			job->cred, job->target_cred, r->handle, &job->reply.handle);
 	default:
 		return -EOPNOTSUPP;
 	}

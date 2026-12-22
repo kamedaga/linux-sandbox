@@ -21,6 +21,8 @@ struct kobox_linux_fs_port {
 	/* Inline attempt on the ring owner: an operation that could sleep for
 	 * I/O, an uncached lookup or another task must return -EAGAIN before any
 	 * visible effect, so a worker can then execute the request unchanged. */
+	/* 登録時に発行された管理権。転送されたファイルには付随しない。 */
+	bool selinux_admin;
 	bool nowait;
 };
 

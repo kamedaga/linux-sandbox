@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "fs_selinux.h"
+#include <linux/magic.h>
 #include "fs_port_internal.h"
 #include <kobox2/filesystem.h>
 #include "fs_shared.h"
 
+#include "fs_xattr.h"
+#include <linux/xattr.h>
 #include <linux/dirent.h>
 #include <linux/file.h>
 #include <linux/filelock.h>
@@ -168,7 +172,11 @@ int kobox_linux_fs_port_snapshot(struct kobox_linux_fs_port *port,
 	unsigned int i;
 	int error;
 
-	*view = (struct kobox_linux_fs_port) { .table = port->table, .shared = port->shared };
+	*view = (struct kobox_linux_fs_port) {
+		.table = port->table,
+		.shared = port->shared,
+		.selinux_admin = port->selinux_admin,
+	};
 	for (i = 0; i < ARRAY_SIZE(handles); i++) {
 		struct file *file;
 
@@ -734,8 +742,16 @@ static ssize_t fs_io(struct kobox_linux_fs_port *port, const struct cred *cred,
 		mutex_lock(&file->f_pos_lock);
 	position = positioned ? &offset :
 		   file->f_mode & FMODE_STREAM ? NULL : &file->f_pos;
-	result = write ? kernel_write(file, buffer, count, position) :
-			 kernel_read(file, buffer, count, position);
+#ifdef CONFIG_SECURITY_SELINUX
+	if (file_inode(file)->i_sb->s_magic == SELINUX_MAGIC)
+		result = kobox_selinux_io(file, buffer, count, position, write,
+					  port->selinux_admin);
+	else
+#endif
+	if (write)
+		result = kernel_write(file, buffer, count, position);
+	else
+		result = kernel_read(file, buffer, count, position);
 	if (lock_position)
 		mutex_unlock(&file->f_pos_lock);
 out:
@@ -1475,19 +1491,27 @@ ssize_t kobox_linux_fs_readlink(struct kobox_linux_fs_port *port,
 
 int kobox_linux_fs_dup_to(struct kobox_linux_fs_port *port,
 			 struct kobox_linux_fs_port *target,
-			 const struct cred *cred, u64 handle, u64 *duplicate)
+			 const struct cred *source_cred, const struct cred *target_cred,
+			 u64 handle, u64 *duplicate)
 {
 	const struct cred *saved;
 	struct file *file;
 	int error;
 
-	if (!target || !cred || !duplicate)
+	if (!target || !source_cred || !target_cred || !duplicate)
 		return -EINVAL;
+
+	saved = override_creds(source_cred);
 	file = fs_file(port, handle);
+	revert_creds(saved);
 	if (IS_ERR(file))
 		return PTR_ERR(file);
-	saved = override_creds(cred);
-	error = fs_install(target, file, duplicate);
+
+	/* 送信者が開いた記述を、受信者の資格情報で検査してから公開する。 */
+	saved = override_creds(target_cred);
+	error = security_file_receive(file);
+	if (!error)
+		error = fs_install(target, file, duplicate);
 	if (error)
 		fput(file);
 	revert_creds(saved);
@@ -1597,6 +1621,72 @@ static int fs_metadata_path(struct kobox_linux_fs_port *port, u64 directory,
 	if (file)
 		fput(file);
 	return 0;
+}
+
+ssize_t kobox_linux_fs_xattr(struct kobox_linux_fs_port *port,
+		const struct cred *cred, u64 handle, const char *path,
+		unsigned int flags, unsigned int op, const char *name,
+		void *value, size_t size, unsigned int options)
+{
+	const struct cred *saved;
+	struct mnt_idmap *idmap;
+	struct path target;
+	ssize_t result;
+
+	if (op != FS_XATTR_LIST && (!name || !*name || strlen(name) > XATTR_NAME_MAX))
+		return -ERANGE;
+	if (size > XATTR_SIZE_MAX)
+		return -E2BIG;
+
+	saved = override_creds(cred);
+	if (handle && !path && (flags & AT_EMPTY_PATH)) {
+		struct file *file = fs_file(port, handle);
+
+		if (IS_ERR(file)) {
+			result = PTR_ERR(file);
+			goto out;
+		}
+		if (file->f_mode & FMODE_PATH) {
+			fput(file);
+			result = -EBADF;
+			goto out;
+		}
+		target = file->f_path;
+		path_get(&target);
+		fput(file);
+		result = 0;
+	} else {
+		result = fs_metadata_path(port, handle, path, flags, &target);
+	}
+	if (result)
+		goto out;
+
+	idmap = mnt_idmap(target.mnt);
+	switch (op) {
+	case FS_XATTR_GET:
+		result = vfs_getxattr(idmap, target.dentry, name, value, size);
+		break;
+	case FS_XATTR_LIST:
+		result = vfs_listxattr(target.dentry, value, size);
+		break;
+	case FS_XATTR_SET:
+	case FS_XATTR_REMOVE:
+		result = mnt_want_write(target.mnt);
+		if (result)
+			break;
+		if (op == FS_XATTR_SET)
+			result = vfs_setxattr(idmap, target.dentry, name, value, size, options);
+		else
+			result = vfs_removexattr(idmap, target.dentry, name);
+		mnt_drop_write(target.mnt);
+		break;
+	default:
+		result = -EINVAL;
+	}
+	path_put(&target);
+out:
+	revert_creds(saved);
+	return result;
 }
 
 int kobox_linux_fs_chmodat(struct kobox_linux_fs_port *port,
@@ -2162,6 +2252,47 @@ struct file *kobox_linux_fs_open_exec(struct kobox_linux_fs_port *port,
 	}
 	revert_creds(saved);
 	return file;
+}
+
+/* AT_EMPTY_PATH は削除済みでも FD が保持する inode を対象にする。 */
+struct file *kobox_linux_fs_open_exec_at(struct kobox_linux_fs_port *port,
+		const struct cred *cred, u64 directory, const char *name,
+		unsigned int flags)
+{
+	const struct cred *saved;
+	struct path path;
+	struct file *file;
+	int error;
+
+	if (*name && !(flags & AT_SYMLINK_NOFOLLOW))
+		return kobox_linux_fs_open_exec(port, cred, directory, name);
+
+	saved = override_creds(cred);
+	error = fs_metadata_path(port, directory, name, flags, &path);
+	if (error)
+		goto out;
+
+	if (d_is_symlink(path.dentry))
+		error = -ELOOP;
+	else if (!d_is_reg(path.dentry) || path_noexec(&path))
+		error = -EACCES;
+	else
+		error = inode_permission(mnt_idmap(path.mnt), d_inode(path.dentry), MAY_EXEC);
+
+	if (!error) {
+		file = dentry_open(&path, O_RDONLY | O_LARGEFILE | __FMODE_EXEC, cred);
+		if (IS_ERR(file)) {
+			error = PTR_ERR(file);
+		} else {
+			error = exe_file_deny_write_access(file);
+			if (error)
+				fput(file);
+		}
+	}
+	path_put(&path);
+out:
+	revert_creds(saved);
+	return error ? ERR_PTR(error) : file;
 }
 
 int kobox_linux_fs_exec_getattr(struct file *file, const struct cred *cred,

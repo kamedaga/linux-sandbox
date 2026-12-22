@@ -8,6 +8,9 @@ struct fs_mount_rule {
     char source[FS_NAME], target[FS_NAME];
     unsigned int kind, readonly, mib;
 };
+/* CLIENT_REGISTER の flags は認証済みの所有者だけが指定できる。 */
+#define FS_REGISTER_SELINUX_ADMIN 1U
+
 struct fs_layout {
     struct fs_mount_rule root;
     unsigned int count, uid, gid;

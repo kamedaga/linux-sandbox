@@ -55,6 +55,7 @@ FS_SOURCES = (
     "kobox/boot/fs_bench.c",
     "kobox/boot/fs_exec.c",
     "kobox/boot/fs_mount.c",
+    "kobox/boot/fs_namespace.c",
     "kobox/boot/fs_backlight.c",
     "../protocol/src/filesystem.c",
 )
@@ -130,5 +131,5 @@ def support_sources(with_gates, device_profile="gpu", with_vt=False):
                        "kobox/boot/fs_shared_gate.c",
                        "kobox/boot/fs_worker_gate.c", "kobox/boot/lifecycle_gate.c")
     return (COMMON_SOURCES + ARCH_SOURCES + device_sources + fs_sources +
-            (("kobox/boot/vt_service.c",) if with_vt else ()) +
+            (("kobox/boot/vt_service.c", "kobox/boot/pty_service.c") if with_vt else ()) +
             (gates if with_gates else ()))

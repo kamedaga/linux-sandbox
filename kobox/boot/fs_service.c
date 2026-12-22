@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "fs_service.h"
+#include "fs_namespace.h"
 #include "fs_port_internal.h"
 #include "fs_exec.h"
 #include "fs_shared.h"
@@ -48,6 +49,7 @@ struct fs_authority {
 };
 
 struct fs_client {
+	struct fs_view *view;
 	pid_t logical_pid;
 	struct kobox_linux_fs_port *port;
 	struct fs_authority __rcu *authority;
@@ -212,6 +214,7 @@ static void fs_client_put(struct fs_client *client)
 		 * may sleep and runs here; only the memory an RCU lookup may still
 		 * be reading waits for the grace period. */
 		kobox_linux_fs_destroy(client->port);
+		fs_view_put(client->view);
 		call_rcu(&rcu_dereference_protected(client->authority, 1)->rcu,
 			 fs_authority_free);
 		kfree_rcu(client, rcu);
@@ -321,9 +324,36 @@ void kobox_linux_fs_service_destroy(struct kobox_linux_fs_service *service)
 	kfree(service);
 }
 
+/* 親番号を指定できるのは管理経路だけ。通常の資格情報派生では同じ
+ * マウントを保持し、レイアウトを受け取ったときだけ名前空間を複製する。 */
+static struct fs_view *fs_register_view(struct kobox_linux_fs_service *service,
+				       u64 parent, const struct fs_layout *layout,
+				       const struct cred *cred)
+{
+	struct fs_client *issuer;
+	struct fs_view *base, *view;
+
+	if (!parent)
+		return layout ? ERR_PTR(-EINVAL) : NULL;
+	mutex_lock(&service->lock);
+	issuer = xa_load(&service->clients, parent);
+	base = issuer ? issuer->view : NULL;
+	if (base)
+		refcount_inc(&base->users);
+	mutex_unlock(&service->lock);
+	if (!issuer)
+		return ERR_PTR(-ENOENT);
+	if (!layout)
+		return base;
+	view = fs_view_create(base, service->root, layout, cred);
+	fs_view_put(base);
+	return view;
+}
+
 static int fs_service_register_pid(struct kobox_linux_fs_service *service,
 				   u64 id, u64 credential_generation,
-				   const struct cred *cred, u64 rights, pid_t pid)
+				   const struct cred *cred, u64 rights, pid_t pid,
+				   u64 parent, const struct fs_layout *layout)
 {
 	struct fs_authority *authority;
 	struct fs_client *client;
@@ -340,9 +370,17 @@ static int fs_service_register_pid(struct kobox_linux_fs_service *service,
 		kfree(client);
 		return -ENOMEM;
 	}
-	client->port = kobox_linux_fs_create(service->root);
+	client->view = fs_register_view(service, parent, layout, cred);
+	if (IS_ERR(client->view)) {
+		error = PTR_ERR(client->view);
+		fs_authority_free(&authority->rcu);
+		kfree(client);
+		return error;
+	}
+	client->port = kobox_linux_fs_create(client->view ? client->view->root : service->root);
 	if (IS_ERR(client->port)) {
 		error = PTR_ERR(client->port);
+		fs_view_put(client->view);
 		fs_authority_free(&authority->rcu);
 		kfree(client);
 		return error;
@@ -371,7 +409,7 @@ int kobox_linux_fs_service_register(struct kobox_linux_fs_service *service,
 {
     /* Internal native owners/gates have no Linux userspace process identity.
      * Ordinary client registration goes through manager-authenticated control. */
-    return fs_service_register_pid(service,id,generation,cred,rights,0);
+    return fs_service_register_pid(service,id,generation,cred,rights,0,0,NULL);
 }
 
 int kobox_linux_fs_service_credentials(struct kobox_linux_fs_service *service,
@@ -1611,6 +1649,13 @@ static int fs_control_prepare(struct kobox_linux_fs_request *job,
 		job->reply.result = -ESTALE;
 		return 0;
 	}
+	if (r->opcode == KB2_FILESYSTEM_OP_CLIENT_REGISTER && r->length &&
+	    (r->length != sizeof(struct fs_layout) ||
+	     r->data.length != KB2_FILESYSTEM_CREDENTIALS_SIZE ||
+	     r->data.offset % 4 || request_size - r->data.offset - r->data.length != r->length)) {
+		job->reply.result = -EINVAL;
+		return 0;
+	}
 	switch (r->opcode) {
 	case KB2_FILESYSTEM_OP_EXEC_OPEN:
 	case KB2_FILESYSTEM_OP_PREAD:
@@ -1735,9 +1780,13 @@ static s64 fs_control_execute(struct kobox_linux_fs_request *job)
 		if (!IS_ERR(cred)) {
 			result = r->opcode == KB2_FILESYSTEM_OP_CLIENT_REGISTER ?
 				fs_service_register_pid(service, r->client,
-					r->credential_generation, cred, r->capabilities, (pid_t)r->offset) :
+					r->credential_generation, cred, r->capabilities, (pid_t)r->offset,
+					r->handle, r->length ? (const struct fs_layout *)
+					(job->snapshot + r->data.offset + r->data.length) : NULL) :
 				kobox_linux_fs_service_credentials(service, r->client,
 					r->credential_generation, cred, r->capabilities);
+			if (!result && r->opcode == KB2_FILESYSTEM_OP_CLIENT_REGISTER && r->length)
+				job->reply.handle = r->client;
 			put_cred(cred);
 		}
 		return result;

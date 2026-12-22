@@ -4,7 +4,7 @@
   "linux_tag": "v6.18.48",
   "linux_commit": "5bbb9c9f8f808710e2123f2b30f0d61d7d698f52",
   "kernel_release": "6.18.48+",
-  "config_sha256": "ce2642f0411fe4046e1ddaf1700686133691b439a48d20f9a673d1b9b3216f64",
+  "config_sha256": "9fc0ab5a7287f9dfbbc0a2efa4976760a1e709c6a360580a3c106892612af2bc",
   "toolchain": {
     "compiler": "clang",
     "compiler_version": "18.1.8",
@@ -126,6 +126,9 @@
     }
   ],
   "required_config": {
+    "CONFIG_NAMESPACES": "y",
+    "CONFIG_TMPFS_XATTR": "y",
+    "CONFIG_OVERLAY_FS": "y",
     "CONFIG_64BIT": "y",
     "CONFIG_KOBOX_HOSTED": "y",
     "CONFIG_BLOCK": "y",

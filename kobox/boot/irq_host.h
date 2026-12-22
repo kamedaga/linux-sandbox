@@ -8,6 +8,8 @@ enum kobox_linux_irq_mode {
 	KOBOX_IRQ_INTX,
 	KOBOX_IRQ_MSI,
 	KOBOX_IRQ_MSIX,
+	/* 上の3方式はPCIの方式別配列の添字。以下はホストに方式の選択を任せる指定。 */
+	KOBOX_IRQ_MANAGED,
 };
 
 struct kobox_linux_irq_route {
@@ -39,6 +41,8 @@ struct kobox_linux_irq_event {
  */
 struct kobox_linux_irq_host {
 	size_t size;
+	/* 物理MSI設定をホストが所有する場合、Linuxは配信用のIRQだけを使用する。 */
+	unsigned int managed;
 	void *context;
 	int (*allocate)(void *context, enum kobox_linux_irq_mode mode,
 			uint32_t index, uint32_t count, uint32_t cpu,

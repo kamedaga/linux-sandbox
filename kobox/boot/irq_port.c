@@ -29,7 +29,7 @@ struct kobox_linux_irq_port {
 	struct irq_domain *wired, *parent;
 	struct fwnode_handle *fwnode;
 	struct xarray routes;
-	unsigned int intx, saved_irq;
+	unsigned int intx, saved_irq, saved_no_msi;
 };
 
 struct hosted_irq {
@@ -233,12 +233,14 @@ static int allocate_irqs(struct irq_domain *domain, unsigned int virq,
 	struct kobox_linux_irq_port *port = domain->host_data;
 	msi_alloc_info_t *info = argument;
 	struct kobox_linux_irq_route *routes;
-	enum kobox_linux_irq_mode mode = KOBOX_IRQ_INTX;
+	enum kobox_linux_irq_mode mode = port->host.managed ? KOBOX_IRQ_MANAGED : KOBOX_IRQ_INTX;
 	unsigned int index = 0, cpu, done = 0;
 	unsigned long flags;
 	int result;
 
 	if (domain != port->wired) {
+		if (port->host.managed)
+			return -EOPNOTSUPP;
 		if (!info || !info->desc || info->desc->dev != &port->device->dev)
 			return -EINVAL;
 		mode = info->desc->pci.msi_attrib.is_msix ? KOBOX_IRQ_MSIX : KOBOX_IRQ_MSI;
@@ -288,7 +290,7 @@ static int allocate_irqs(struct irq_domain *domain, unsigned int virq,
 			goto rollback;
 		}
 		irq_domain_set_info(domain, irq->virq, irq->route.hwirq, &host_chip, irq,
-			mode == KOBOX_IRQ_INTX ? handle_level_irq : handle_edge_irq, NULL, NULL);
+			domain == port->wired ? handle_level_irq : handle_edge_irq, NULL, NULL);
 		irq_data_update_effective_affinity(irq_domain_get_irq_data(domain, irq->virq),
 						   cpumask_of(cpu));
 		done++;
@@ -398,6 +400,7 @@ int kobox_linux_irq_attach(struct pci_dev *device,
 	port->device = pci_dev_get(device);
 	port->host = *host;
 	port->saved_irq = device->irq;
+	port->saved_no_msi = device->no_msi;
 	xa_init(&port->routes);
 	port->fwnode = irq_domain_alloc_named_fwnode(dev_name(&device->dev));
 	if (!port->fwnode)
@@ -412,7 +415,7 @@ int kobox_linux_irq_attach(struct pci_dev *device,
 	/* A host may grant message interrupts without an INTx route. Preserve
 	 * that boundary: no invented wired IRQ and no successful INTx fallback.
 	 */
-	if (result == -EOPNOTSUPP) {
+	if (result == -EOPNOTSUPP && !host->managed) {
 		irq_domain_remove(port->wired);
 		port->wired = NULL;
 		result = 0;
@@ -421,6 +424,10 @@ int kobox_linux_irq_attach(struct pci_dev *device,
 	}
 	port->intx = result;
 	device->irq = port->intx;
+	/* カーネルが管理するMSI-X表にはLinuxから書き込めない。
+	 * ドライバには割当て済みの単一IRQを渡し、二重設定を防ぐ。 */
+	if (host->managed)
+		device->no_msi = 1;
 	dev_set_msi_domain(&device->dev, port->parent);
 	/* Real devices may advertise MSI differently from the synthetic IRQ
 	 * gate. Record the Linux-visible capabilities and routing prerequisite
@@ -480,6 +487,8 @@ int kobox_linux_irq_detach(struct kobox_linux_irq_port *port)
 		msi_remove_device_irq_domain(&port->device->dev, MSI_DEFAULT_DOMAIN);
 	dev_set_msi_domain(&port->device->dev, NULL);
 	port->device->irq = port->saved_irq;
+	if (port->host.managed)
+		port->device->no_msi = port->saved_no_msi;
 	irq_domain_remove(port->parent);
 	if (port->wired)
 		irq_domain_remove(port->wired);
